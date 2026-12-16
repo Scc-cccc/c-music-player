@@ -10,6 +10,9 @@ workflows:
         script: |
           set -e
           xcodebuild -project CMusicApp.xcodeproj -target CMusicApp -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR=$PWD/build build
+          ls -la build/CMusicApp.app
+          test -f build/CMusicApp.app/Assets.car
+          ls build/CMusicApp.app/AppIcon*.png
       - name: Package IPA
         script: |
           set -e
