@@ -51,6 +51,84 @@ func hex(_ s:String)->Color{
 }
 
 
+// 歌曲缓存：播放过的歌曲下载到本地（Caches/songcache），下次播同一首直接走本地文件，
+// 不再走音源解析/流式。设置里可开关、看占用、一键清理。关掉后不读不写，已缓存文件保留。
+@MainActor final class SongCache: ObservableObject {
+    static let shared = SongCache()
+    @Published var enabled: Bool = UserDefaults.standard.object(forKey: "cacheEnabled") as? Bool ?? true
+    @Published var totalBytes: Int64 = 0
+    @Published var songCount: Int = 0
+    private var downloading: Set<String> = []
+    private var dir: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let d = base.appendingPathComponent("songcache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    init() { refreshStats() }
+    func setEnabled(_ on: Bool) {
+        enabled = on
+        UserDefaults.standard.set(on, forKey: "cacheEnabled")
+    }
+    // 歌曲 id 已带平台前缀（wy/tx/kg/qs），做缓存键；非法字符换 _
+    private func key(_ song: Song) -> String {
+        song.id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }.joined()
+    }
+    func localURL(for song: Song) -> URL? {
+        guard enabled else { return nil }
+        let k = key(song)
+        guard !k.isEmpty, k != "empty" else { return nil }
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.first {
+            $0.deletingPathExtension().lastPathComponent == k &&
+                ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 10240
+        }
+    }
+    // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过，失败静默（下次播再试）
+    func cache(song: Song, from urlString: String) {
+        guard enabled, !urlString.hasPrefix("file:"), let url = URL(string: urlString) else { return }
+        let k = key(song)
+        guard !k.isEmpty, k != "empty", !downloading.contains(k), localURL(for: song) == nil else { return }
+        downloading.insert(k)
+        Task {
+            defer { downloading.remove(k) }
+            var req = URLRequest(url: url)
+            req.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
+            guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let dest = dir.appendingPathComponent("\(k).\(Self.audioExt(url: url, mime: resp.mimeType))")
+            try? FileManager.default.removeItem(at: dest)
+            do { try FileManager.default.moveItem(at: tmp, to: dest) } catch { return }
+            refreshStats()
+        }
+    }
+    private static func audioExt(url: URL, mime: String?) -> String {
+        let e = url.pathExtension.lowercased()
+        if ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"].contains(e) { return e }
+        switch mime ?? "" {
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/aac": return "aac"
+        case "audio/flac", "audio/x-flac": return "flac"
+        case "audio/ogg": return "ogg"
+        default: return "mp3"
+        }
+    }
+    func clear() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for f in files { try? FileManager.default.removeItem(at: f) }
+        refreshStats()
+    }
+    func refreshStats() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        var total: Int64 = 0
+        for f in files { total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+        totalBytes = total
+        songCount = files.count
+    }
+    var sizeText: String { ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file) }
+}
+
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
     @Published var queue: [Song] = []
@@ -255,8 +333,11 @@ func hex(_ s:String)->Color{
             msg = "音频被其他应用占用，已暂停"
             syncLiveActivity(); return
         }
-        if let u = cur.url, !u.isEmpty {
+        if let local = SongCache.shared.localURL(for: cur) {
+            start(url: local.absoluteString)
+        } else if let u = cur.url, !u.isEmpty {
             start(url: u)
+            SongCache.shared.cache(song: cur, from: u)
         } else {
             playing = true; msg = "音源解析中…"; syncLiveActivity()
             let targetId = cur.id
@@ -265,6 +346,7 @@ func hex(_ s:String)->Color{
                     let u = try await SourceEngine.shared.resolve(song: cur, sources: sources)
                     guard self.song?.id == targetId else { return }
                     self.queue[self.index].url = u
+                    SongCache.shared.cache(song: cur, from: u)
                     self.msg = ""
                     if self.playing { self.start(url: u) } else { self.syncLiveActivity() }
                 } catch {
@@ -667,28 +749,40 @@ struct ContentView: View {
                 Spacer().frame(height:26)
                 Vinyl(song:cur,playing:p.playing,colors:bgColors)
                 VStack(spacing:5){
+                    // 固定高度+单行：切歌时歌名长短/换行不改变布局高度，整页不跳
                     Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.75).frame(height:32)
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1).minimumScaleFactor(0.8).frame(height:20)
                 }
                 LyricsView(p:p)
-                if !p.msg.isEmpty{ Text(p.msg).font(.caption).foregroundStyle(.white.opacity(0.85)).padding(.horizontal,24).multilineTextAlignment(.center) }
+                    .overlay(alignment:.bottom){
+                        if !p.msg.isEmpty{
+                            Text(p.msg).font(.caption).foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal,12).padding(.vertical,6)
+                                .background(.black.opacity(0.45),in:RoundedRectangle(cornerRadius:12))
+                                .padding(.horizontal,24).padding(.bottom,4)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 VStack(spacing:8){
                     Slider(value:Binding(get:{p.progress},set:{p.seek($0)}),in:0...1).tint(.white)
-                    HStack{ Text(fmt(p.progress*p.duration)); Spacer(); Text(fmt(p.duration)) }
+                    HStack{ Text(fmt(p.progress*p.duration)).frame(width:46,alignment:.leading); Spacer(); Text(fmt(p.duration)).frame(width:46,alignment:.trailing) }
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                     HStack{
                         Button{ p.cycleRepeat() }label:{
                             HStack(spacing:4){
                                 Image(systemName: p.repeatMode == 1 ? "repeat.1" : "repeat").font(.system(size:16))
                                 Text(p.repeatMode == 0 ? "顺序" : (p.repeatMode == 1 ? "单曲循环" : "列表循环")).font(.caption)
-                            }.frame(height:32).foregroundStyle(p.repeatMode == 0 ? .white.opacity(0.55) : .green)
+                            }.frame(width:104,height:32,alignment:.leading).foregroundStyle(p.repeatMode == 0 ? .white.opacity(0.55) : .green)
                         }.buttonStyle(SpringButton())
                         Spacer()
                         Button{ p.toggleShuffle() }label:{
                             HStack(spacing:4){
                                 Image(systemName:"shuffle").font(.system(size:16))
                                 Text("随机").font(.caption)
-                            }.frame(height:32).foregroundStyle(p.shuffle ? .green : .white.opacity(0.55))
+                            }.frame(width:72,height:32,alignment:.trailing).foregroundStyle(p.shuffle ? .green : .white.opacity(0.55))
                         }.buttonStyle(SpringButton())
                     }
                 }.padding(.horizontal,24)
@@ -866,7 +960,8 @@ struct LyricsView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24)
+        // 空状态（加载中/暂无歌词）和歌词列表同高，切歌时布局不跳
+        .frame(maxWidth: .infinity, alignment: .topLeading).frame(height: 156).padding(.horizontal, 24)
         .animation(.spring(response: 0.45, dampingFraction: 0.7), value: cur)
     }
 }
@@ -1598,19 +1693,73 @@ struct SearchView: View {
     @ObservedObject var p:Player
     @State private var q=""; @State private var platform="网易云"; @State private var results:[Song]=[]
     @State private var msg=""
+    @State private var hot:[String]=[]
+    @State private var hotMsg=""
+    @State private var searched=false
     var body: some View {
         NavigationStack{
             VStack{
                 Picker("",selection:$platform){ ForEach(["网易云","QQ音乐","酷狗","汽水"],id:\.self){Text($0).tag($0)} }
                     .pickerStyle(.segmented).padding(.horizontal)
                 if !msg.isEmpty{ Text(msg).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-                List(results){ s in SongRow(song:s,p:p){ p.playSong(s) } }
+                if searched {
+                    List(results){ s in SongRow(song:s,p:p){ p.playSong(s) } }
+                } else {
+                    // 热门搜索（网易云热搜词），点词直接搜
+                    ScrollView{
+                        VStack(alignment:.leading,spacing:12){
+                            HStack{
+                                Image(systemName:"flame.fill").foregroundStyle(.orange)
+                                Text("热门搜索").font(.headline)
+                                Spacer()
+                                Button{ Haptics.tap(); Task{ await loadHot() } }label:{ Image(systemName:"arrow.clockwise") }
+                            }
+                            if hot.isEmpty{
+                                Text(hotMsg.isEmpty ? "加载中…" : hotMsg).font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                LazyVGrid(columns:[GridItem(.adaptive(minimum:96),spacing:8)],alignment:.leading,spacing:8){
+                                    ForEach(Array(hot.enumerated()),id:\.offset){ i,word in
+                                        Button{
+                                            Haptics.tap()
+                                            q = word; platform = "网易云"
+                                            Task{ await search() }
+                                        }label:{
+                                            HStack(spacing:4){
+                                                Text("\(i + 1)").font(.caption).foregroundStyle(i < 3 ? .orange : .secondary)
+                                                Text(word).font(.subheadline).lineLimit(1)
+                                            }
+                                            .padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:34,alignment:.leading)
+                                            .background(.secondary.opacity(0.12),in:Capsule())
+                                        }.buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }.padding()
+                    }
+                }
             }.navigationTitle("搜索")
             .searchable(text:$q,prompt:"搜歌曲")
             .onSubmit(of:.search){ Task{ await search() } }
+            .onChange(of:q){ _,v in if v.isEmpty{ searched = false; results = []; msg = "" } }
+            .task{ await loadHot() }
         }
     }
+    // 网易云热搜接口（实测 type=1111 返回 result.hots[].first）
+    func loadHot() async {
+        hotMsg = ""
+        guard let url = URL(string:"https://music.163.com/api/search/hot?type=1111") else { return }
+        var req = URLRequest(url:url); req.timeoutInterval = 12
+        req.setValue(PlatformAPI.desktopUA,forHTTPHeaderField:"User-Agent")
+        req.setValue("https://music.163.com/",forHTTPHeaderField:"Referer")
+        guard let (data,_) = try? await URLSession.shared.data(for:req),
+              let obj = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let result = obj["result"] as? [String:Any],
+              let hots = result["hots"] as? [[String:Any]] else { hotMsg = "热门搜索加载失败，点右上角刷新重试"; return }
+        hot = hots.compactMap{ $0["first"] as? String }
+        if hot.isEmpty{ hotMsg = "热门搜索加载失败，点右上角刷新重试" }
+    }
     func search() async {
+        searched = true
         msg="搜索中…"
         // 网易云公开搜索接口（其余平台 v1 占位提示）
         guard platform=="网易云" else { msg="\(platform)搜索 v1 占位，先用网易云或导入音源"; results=[]; return }
@@ -1703,6 +1852,7 @@ struct SourceEditView: View {
 
 struct SettingsView: View {
     @ObservedObject var p:Player
+    @ObservedObject var cache = SongCache.shared
     @State private var link=""; @State private var msg=""; @State private var busy=false
     @State private var editing: EditSource?
     var body: some View {
@@ -1733,8 +1883,16 @@ struct SettingsView: View {
                         }.contentShape(Rectangle()).onTapGesture{ editing=EditSource(id:s,entry:s) }
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
                 }
+                Section("歌曲缓存"){
+                    Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
+                    HStack{ Text("已缓存"); Spacer(); Text("\(cache.songCount) 首 · \(cache.sizeText)").foregroundStyle(.secondary) }
+                    Button("清理缓存",role:.destructive){ Haptics.tap(); cache.clear() }.disabled(cache.songCount == 0)
+                    Text("下次播同一首直接走本地缓存，不用重新解析。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("关于"){ Text("C Music v1 原型") }
             }.navigationTitle("设置")
+            .onAppear{ cache.refreshStats() }
             .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
         }
     }
