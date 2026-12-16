@@ -148,6 +148,8 @@ func hex(_ s:String)->Color{
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
     @Published var repeatMode: Int = UserDefaults.standard.integer(forKey: "repeatMode")
     @Published var shuffle: Bool = UserDefaults.standard.bool(forKey: "shuffle")
+    // 允许和其他应用同时播放（mixWithOthers），默认关，设置里单独开关
+    @Published var mixWithOthers: Bool = UserDefaults.standard.bool(forKey: "mixWithOthers")
     private var av: AVPlayer?
     private var loadedURL = ""
     private var pendingSeek: Double? = nil
@@ -157,13 +159,44 @@ func hex(_ s:String)->Color{
     private var statusObs: NSKeyValueObservation?
     private var wasPlayingBeforeInterruption = false
     private var lastPlayAt = Date.distantPast
+    // 当前这首是否真的出过声（rate > 0 过）。没出过声就停（解析/缓冲/灵动岛切歌）
+    // 不是被其他应用占用，不许误报打断
+    private var playerDidPlay = false
+    private var sessionRetryTask: Task<Void, Never>?
     private var lyricTask: Task<Void, Never>?
     // 刚进 App 还没选歌：点播放随机播一首；选过歌（或随机播过）后关闭，之后没歌只提示
     private var launchRandomAvailable = true
     private var randomLoading = false
     private var pendingActivityState: CMusicActivityAttributes.ContentState?
     private var activityUpdateTask: Task<Void, Never>?
-    init() { registerAudioObservers() }
+    init() {
+        // 随机与循环互斥：旧版本存下的双开状态启动时清掉（保留随机）
+        if shuffle, repeatMode != 0 {
+            repeatMode = 0
+            UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
+        }
+        registerAudioObservers()
+    }
+    // 音频会话统一入口：同时播放开 -> mixWithOthers，不打断其他应用；
+    // 关 -> 独占。activate 为 false 时只设类别不激活（暂停时切换不抢音频）
+    private func applyAudioSession(activate: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: mixWithOthers ? [.mixWithOthers] : [])
+        if activate { try session.setActive(true) }
+    }
+    func setMixWithOthers(_ on: Bool) {
+        mixWithOthers = on
+        UserDefaults.standard.set(on, forKey: "mixWithOthers")
+        // 立即生效：播放中直接换类别并重新激活；没播放先停用会话再换类别，
+        // 不抢正在播的其他应用，下次播放按新设置走
+        if playing {
+            try? applyAudioSession(activate: true)
+            if let av = av, av.rate == 0 { av.play() }
+        } else {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            try? applyAudioSession(activate: false)
+        }
+    }
     // 被其他软件打断（来电/其他播放器抢音频/耳机拔出）时，playing 必须跟着真停，
     // 所有播放按钮和灵动岛都读 playing，不许假装在播
     private func registerAudioObservers() {
@@ -217,10 +250,14 @@ func hex(_ s:String)->Color{
             Task { @MainActor in self?.checkPlayerStopped(pl) }
         }
     }
-    // rate 变 0 且状态 paused（不是缓冲 waiting、不是播完、不是刚按下播放）= 被系统/其他软件停了
+    // rate 变 0 且状态 paused（不是缓冲 waiting、不是播完、不是刚按下播放）= 被系统/其他软件停了。
+    // 灵动岛切歌后新歌还在解析/缓冲、没真正出过声时 rate 也是 0，那不是被占用，
+    // 必须 playerDidPlay 为真才判定，避免进 App 看到「被占用」误报
     private func checkPlayerStopped(_ player: AVPlayer) {
-        guard playing, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
-        guard Date().timeIntervalSince(lastPlayAt) > 1.0 else { return }
+        if player.rate > 0 { playerDidPlay = true }
+        guard playing, playerDidPlay, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
+        guard player.currentItem?.status == .readyToPlay else { return }
+        guard Date().timeIntervalSince(lastPlayAt) > 2.5 else { return }
         if duration > 0 {
             let remain = duration - player.currentTime().seconds
             if remain.isFinite, remain <= 1.0 { return }
@@ -319,16 +356,29 @@ func hex(_ s:String)->Color{
         } else {
             queue.append(s); index = queue.count - 1
         }
-        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil
+        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
     }
-    func play() {
+    func play() { playAttempt(retry: 0) }
+    private func playAttempt(retry: Int) {
         guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; endLiveActivity(); return }
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback)
-            try AVAudioSession.sharedInstance().setActive(true)
+            try applyAudioSession(activate: true)
         } catch {
+            // 灵动岛按钮在后台唤起 App 切歌时，激活会话偶尔瞬时失败，
+            // 先隔一会儿重试两次，不要一上来就报「被占用」并暂停
+            if retry < 2 {
+                playing = true; msg = "正在恢复播放…"; syncLiveActivity()
+                sessionRetryTask?.cancel()
+                let targetId = cur.id
+                sessionRetryTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(retry == 0 ? 500_000_000 : 1_200_000_000))
+                    guard !Task.isCancelled, let self = self, self.playing, self.song?.id == targetId else { return }
+                    self.playAttempt(retry: retry + 1)
+                }
+                return
+            }
             playing = false; timer?.invalidate(); lyricTask?.cancel()
             msg = "音频被其他应用占用，已暂停"
             syncLiveActivity(); return
@@ -363,7 +413,7 @@ func hex(_ s:String)->Color{
         if av == nil || loadedURL != url {
             av?.pause()
             av = AVPlayer(playerItem: AVPlayerItem(url: u))
-            loadedURL = url
+            loadedURL = url; playerDidPlay = false
             if let player = av { observePlayer(player) }
         }
         if let target = pendingSeek {
@@ -375,6 +425,7 @@ func hex(_ s:String)->Color{
         av?.play(); playing = true; startTimer(); syncLiveActivity()
     }
     func pause() {
+        sessionRetryTask?.cancel(); sessionRetryTask = nil
         wasPlayingBeforeInterruption = false
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
     }
@@ -403,8 +454,21 @@ func hex(_ s:String)->Color{
         }
         syncLiveActivity()
     }
-    func cycleRepeat() { repeatMode = (repeatMode + 1) % 3; UserDefaults.standard.set(repeatMode, forKey: "repeatMode") }
-    func toggleShuffle() { shuffle.toggle(); UserDefaults.standard.set(shuffle, forKey: "shuffle") }
+    private func saveMode() {
+        UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
+        UserDefaults.standard.set(shuffle, forKey: "shuffle")
+    }
+    // 随机与循环互斥：点循环进单曲/列表循环时随机自动关；点随机开时循环自动关
+    func cycleRepeat() {
+        repeatMode = (repeatMode + 1) % 3
+        if repeatMode != 0 { shuffle = false }
+        saveMode()
+    }
+    func toggleShuffle() {
+        shuffle.toggle()
+        if shuffle { repeatMode = 0 }
+        saveMode()
+    }
     // 待放歌单一个图标按钮：循环 <-> 随机 点一下切换（顺序态先进入列表循环），与播放页同一组状态
     func toggleQueueMode() {
         if shuffle {
@@ -414,8 +478,7 @@ func hex(_ s:String)->Color{
         } else {
             shuffle = true; repeatMode = 0
         }
-        UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
-        UserDefaults.standard.set(shuffle, forKey: "shuffle")
+        saveMode()
     }
     func next() {
         guard !queue.isEmpty else { return }
@@ -442,7 +505,7 @@ func hex(_ s:String)->Color{
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
-        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil
+        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
         refreshCoverColors(); refreshLyrics(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
     }
@@ -451,6 +514,7 @@ func hex(_ s:String)->Color{
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
+                if av.rate > 0 { s.playerDidPlay = true }
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
@@ -506,11 +570,8 @@ func hex(_ s:String)->Color{
             let size = CGSize(width: side, height: side)
             let renderer = UIGraphicsImageRenderer(size: size)
             let small = renderer.image { ctx in
-                // 背景：封面填满压暗；前景：整张封面完整 fit，不裁切
-                let fill = max(side / image.size.width, side / image.size.height)
-                let fw = image.size.width * fill, fh = image.size.height * fill
-                image.draw(in: CGRect(x: (side - fw) / 2, y: (side - fh) / 2, width: fw, height: fh))
-                ctx.cgContext.setFillColor(UIColor.black.withAlphaComponent(0.55).cgColor)
+                // 纯黑底 + 整张封面完整 fit，不裁切、不叠压暗的填满图（那看起来像封面被遮挡）
+                ctx.cgContext.setFillColor(UIColor.black.cgColor)
                 ctx.cgContext.fill(CGRect(x: 0, y: 0, width: side, height: side))
                 let fit = min(side / image.size.width, side / image.size.height)
                 let w = image.size.width * fit, h = image.size.height * fit
@@ -807,7 +868,11 @@ struct ContentView: View {
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
             .padding(.trailing,16).padding(.top,6)
         }
-        .onAppear{ AccountAvatar.refreshMissing() }
+        .onAppear{
+            AccountAvatar.refreshMissing()
+            // 还在播就清掉过期的占用/打断提示（灵动岛切歌后进 App 不该看到被占用）
+            if p.playing, p.msg.contains("占用") || p.msg.contains("打断") { p.msg = "" }
+        }
         .sheet(item:$sheet){ s in
             switch s{
             case .account: AccountView()
@@ -1882,6 +1947,11 @@ struct SettingsView: View {
                                 })).labelsHidden()
                         }.contentShape(Rectangle()).onTapGesture{ editing=EditSource(id:s,entry:s) }
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
+                }
+                Section("播放"){
+                    Toggle("允许和其他应用同时播放",isOn:Binding(get:{ p.mixWithOthers },set:{ p.setMixWithOthers($0) }))
+                    Text("开着时 C Music 和其他应用的声音一起播，互不打断；关掉时播放会暂停其他应用。切换立即生效。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
                     Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
