@@ -1693,7 +1693,8 @@ let platforms:[Platform]=[
         let deadline = expire > 0 ? Date(timeIntervalSince1970: TimeInterval(expire)) : Date().addingTimeInterval(300)
         var confirmed = false
         var scanned = false
-        var backoff: UInt64 = 2_000_000_000
+        var backoff: UInt64 = 1_500_000_000
+        var scannedAt: Date? = nil
         while Date() < deadline {
             if Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: backoff)
@@ -1719,8 +1720,27 @@ let platforms:[Platform]=[
             let cdata = co["data"] as? [String: Any] ?? [:]
             let errCode = PlatformAPI.int(cdata["error_code"])
             let st = PlatformAPI.str(cdata["status"])
-            if st == "scanned" { scanned = true }
+            if st == "scanned" { scanned = true; if scannedAt == nil { scannedAt = Date() } }
             if st == "confirmed" { scanned = true; confirmed = true }
+            // 确认后 cookie 也可能在响应体里，或要跟 redirect_url 才下发
+            for name in ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"] {
+                let v = PlatformAPI.str(cdata[name])
+                if !v.isEmpty { cookies[name] = v }
+            }
+            if confirmed && cookies["sessionid"] == nil && cookies["sessionid_ss"] == nil {
+                let redirect = PlatformAPI.str(cdata["redirect_url"]).isEmpty
+                    ? PlatformAPI.str(cdata["next"]) : PlatformAPI.str(cdata["redirect_url"])
+                if redirect.hasPrefix("http") {
+                    let cookieStr2 = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                    let (_, _, rc) = await req(redirect, cookie: cookieStr2, ua: ua)
+                    for (k, v) in PlatformAPI.dict(rc) { cookies[k] = v }
+                }
+            }
+            if cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil
+                || cookies["sid_tt"] != nil || cookies["sid_guard"] != nil {
+                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                return
+            }
             if errCode == 7 {
                 // 限流：退避降频（2s→5s→10s→20s 封顶），状态文案保留进度不回退
                 backoff = min(backoff * 2 + 1_000_000_000, 20_000_000_000)
@@ -1729,13 +1749,13 @@ let platforms:[Platform]=[
                     : "等待扫码（接口限流，自动重试）"
                 continue
             }
-            backoff = 2_000_000_000
+            backoff = 1_500_000_000
             if PlatformAPI.str(cdata["account_flow"]) == "verify" || errCode == 2046 {
                 status = "已扫码，但汽水要求短信验证，本版走不了。用下面 PC 网页登录完成。"
                 return
             }
             switch st {
-            case "scanned": status = "已扫码，请在手机上确认登录"
+            case "scanned": status = (scannedAt != nil && Date().timeIntervalSince(scannedAt!) > 20) ? "已扫码未确认：请用抖音 App 扫码确认（汽水 App 确认无效），或刷新二维码" : "已扫码，请在抖音 App 上确认登录"
             case "confirmed": status = "已扫码确认，等待登录结果"
             case "expired": status = "二维码过期，点刷新二维码"; return
             case "error", "failed":
@@ -1949,7 +1969,7 @@ struct AccountView: View {
                         if m == 0 { qr.start(platform) } else { qr.stop() }
                     }
                     if mode == 0 {
-                        Text("请使用已登录的\(selected) App 扫码并确认登录")
+                        Text(selected == "汽水" ? "请使用已登录的抖音 App 扫码并确认登录（汽水 App 扫码无法完成确认）" : "请使用已登录的\(selected) App 扫码并确认登录")
                             .font(.subheadline).foregroundStyle(.gray)
                         ZStack {
                             RoundedRectangle(cornerRadius: 24).fill(.white)
@@ -2095,6 +2115,7 @@ struct SearchView: View {
     @State private var msg=""
     @State private var hot:[String]=[]
     @State private var hotMsg=""
+    @State private var hotLoading=false
     @State private var searched=false
     var body: some View {
         NavigationStack{
@@ -2112,7 +2133,12 @@ struct SearchView: View {
                                 Image(systemName:"flame.fill").foregroundStyle(.orange)
                                 Text("热门搜索").font(.headline)
                                 Spacer()
-                                Button{ Haptics.tap(); Task{ await loadHot() } }label:{ Image(systemName:"arrow.clockwise") }
+                                Button{ Haptics.tap(); Task{ await loadHot() } }label:{
+                                    if hotLoading{ ProgressView().controlSize(.small) }
+                                    else{ Image(systemName:"arrow.clockwise") }
+                                }
+                                .frame(width:36,height:36).contentShape(Rectangle())
+                                .disabled(hotLoading)
                             }
                             if hot.isEmpty{
                                 Text(hotMsg.isEmpty ? "加载中…" : hotMsg).font(.caption).foregroundStyle(.secondary)
@@ -2146,7 +2172,9 @@ struct SearchView: View {
     }
     // 网易云热搜接口（实测 type=1111 返回 result.hots[].first）
     func loadHot() async {
-        hotMsg = ""
+        if hotLoading{ return }
+        hotLoading = true; defer{ hotLoading = false }
+        hotMsg = hot.isEmpty ? "" : "刷新中…"
         guard let url = URL(string:"https://music.163.com/api/search/hot?type=1111") else { return }
         var req = URLRequest(url:url); req.timeoutInterval = 12
         req.setValue(PlatformAPI.desktopUA,forHTTPHeaderField:"User-Agent")
@@ -2155,28 +2183,39 @@ struct SearchView: View {
               let obj = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
               let result = obj["result"] as? [String:Any],
               let hots = result["hots"] as? [[String:Any]] else { hotMsg = "热门搜索加载失败，点右上角刷新重试"; return }
-        hot = hots.compactMap{ $0["first"] as? String }
-        if hot.isEmpty{ hotMsg = "热门搜索加载失败，点右上角刷新重试" }
+        let words = hots.compactMap{ $0["first"] as? String }
+        if words.isEmpty{ hotMsg = "热门搜索加载失败，点右上角刷新重试" }
+        else{ hot = words; hotMsg = "" }
     }
     func search() async {
         searched = true
-        msg="搜索中…"
-        // 网易云公开搜索接口（其余平台 v1 占位提示）
-        guard platform=="网易云" else { msg="\(platform)搜索 v1 占位，先用网易云或导入音源"; results=[]; return }
-        let enc=q.addingPercentEncoding(withAllowedCharacters:.urlQueryAllowed) ?? q
-        guard let url=URL(string:"https://music.163.com/api/search/get/web?csrf_token=&hlpretag=&hlposttag=&s=\(enc)&type=1&offset=0&total=true&limit=20"),
-              let (data,_)=try? await URLSession.shared.data(from:url),
-              let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-              let result=obj["result"] as? [String:Any],
-              let songs=result["songs"] as? [[String:Any]] else { msg="搜索失败，检查网络"; return }
-        results=songs.compactMap{ d in
-            guard let id=d["id"] as? Int, let name=d["name"] as? String else{return nil}
-            let artists=(d["artists"] as? [[String:Any]])?.compactMap{$0["name"] as? String}.joined(separator:"/") ?? ""
-            let album=(d["album"] as? [String:Any])?["name"] as? String ?? ""
-            let pic=(d["album"] as? [String:Any])?["picUrl"] as? String ?? ""
-            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:[],platform:"网易云",source:"wy",rawId:"\(id)",img:pic)
+        msg = "搜索中…"
+        guard platform == "网易云" else { msg = "\(platform)搜索 v1 占位，先用网易云或导入音源"; results = []; return }
+        let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+        // cloudsearch 才带 al.picUrl 真实封面；旧 search/get/web 的 album 只有 picId 没 picUrl，
+        // 之前解析 picUrl 恒为空，搜索列表全是占位图。不带 UA/Referer 还会返回加密串。
+        guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(enc)&type=1&offset=0&limit=20") else { msg = "搜索失败，检查网络"; return }
+        var req = URLRequest(url: url); req.timeoutInterval = 12
+        req.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = obj["result"] as? [String: Any],
+              let songs = result["songs"] as? [[String: Any]] else { msg = "搜索失败，检查网络"; return }
+        results = songs.compactMap { d in
+            let id = PlatformAPI.int(d["id"])
+            let name = PlatformAPI.str(d["name"])
+            guard id > 0, !name.isEmpty else { return nil }
+            let artists = ((d["ar"] as? [[String: Any]]) ?? (d["artists"] as? [[String: Any]]) ?? [])
+                .compactMap { $0["name"] as? String }.joined(separator: "/")
+            let al = (d["al"] as? [String: Any]) ?? (d["album"] as? [String: Any]) ?? [:]
+            let pic = PlatformAPI.str(al["picUrl"])
+            return Song(id: "wy\(id)", title: name, artist: artists, album: PlatformAPI.str(al["name"]),
+                        colors: ["EF4444", "7C3AED", "F59E0B"], lyrics: [], platform: "网易云",
+                        source: "wy", rawId: "\(id)", img: pic,
+                        durationSec: Double(PlatformAPI.int(d["dt"] ?? d["duration"])) / 1000)
         }
-        msg=results.isEmpty ? "没搜到" : "点歌曲加入待放（播放需导入音源解析）"
+        msg = results.isEmpty ? "没搜到" : "点歌曲加入待放（播放需导入音源解析）"
     }
 }
 
