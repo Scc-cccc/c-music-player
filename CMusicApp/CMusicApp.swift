@@ -108,9 +108,10 @@ func hex(_ s:String)->Color{
     private func key(_ song: Song) -> String {
         song.id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }.joined()
     }
-    func localURL(for song: Song) -> URL? {
+    // 缓存键带音质：选了无损不能命中之前缓存的 128k 文件，反之亦然
+    func localURL(for song: Song, quality: String = "320k") -> URL? {
         guard enabled else { return nil }
-        let k = key(song)
+        let k = key(song) + "_" + quality
         guard !k.isEmpty, k != "empty" else { return nil }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         let hit = files.first {
@@ -124,10 +125,10 @@ func hex(_ s:String)->Color{
         return hit
     }
     // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过，失败静默（下次播再试）
-    func cache(song: Song, from urlString: String) {
+    func cache(song: Song, from urlString: String, quality: String = "320k") {
         guard enabled, !urlString.hasPrefix("file:"), let url = URL(string: urlString) else { return }
-        let k = key(song)
-        guard !k.isEmpty, k != "empty", !downloading.contains(k), localURL(for: song) == nil else { return }
+        let k = key(song) + "_" + quality
+        guard !k.isEmpty, k != "empty", !downloading.contains(k), localURL(for: song, quality: quality) == nil else { return }
         downloading.insert(k)
         Task {
             defer { downloading.remove(k) }
@@ -197,8 +198,26 @@ func hex(_ s:String)->Color{
     @Published var shuffle: Bool = UserDefaults.standard.bool(forKey: "shuffle")
     // 允许和其他应用同时播放（mixWithOthers），默认关，设置里单独开关
     @Published var mixWithOthers: Bool = UserDefaults.standard.bool(forKey: "mixWithOthers")
+    // 切歌过渡（Crossfade）秒数：0 = 关，1-8 秒可调，默认 3 秒，设置里改
+    @Published var crossfadeSec: Int = UserDefaults.standard.object(forKey: "crossfadeSec") as? Int ?? 3
+    // 音质：128k 标准 / 320k 高 / flac 无损，默认 320k，设置里改；解析失败自动降级
+    @Published var quality: String = UserDefaults.standard.string(forKey: "audioQuality") ?? "320k"
+    struct QualityOption: Identifiable { let id: String; let label: String }
+    static let qualityOptions: [QualityOption] = [
+        QualityOption(id: "128k", label: "标准 128k"),
+        QualityOption(id: "320k", label: "高 320k"),
+        QualityOption(id: "flac", label: "无损 FLAC"),
+    ]
     private var av: AVPlayer?
     private var loadedURL = ""
+    private var loadedSongId = ""
+    // Crossfade 时正在淡出的上一首播放器（新歌淡入的同时它淡出，淡完停掉）
+    private var outgoing: AVPlayer?
+    private var fadeTask: Task<Void, Never>?
+    // 被占用/被其他应用打断时记下当前歌和位置：恢复时点播放继续这首同位置，
+    // 不许自动跳下一首（自动跳歌只用于正常播放时解析失败）
+    private var interruptedSongId = ""
+    private var interruptedPosition: Double = 0
     private var pendingSeek: Double? = nil
     private var timer: Timer?
     private var liveActivity: Activity<CMusicActivityAttributes>?
@@ -251,6 +270,19 @@ func hex(_ s:String)->Color{
             try? applyAudioSession(activate: false)
         }
     }
+    func setCrossfade(_ sec: Int) {
+        crossfadeSec = min(8, max(0, sec))
+        UserDefaults.standard.set(crossfadeSec, forKey: "crossfadeSec")
+        if crossfadeSec == 0 { finishFade() }
+    }
+    func setQuality(_ q: String) {
+        guard Self.qualityOptions.contains(where: { $0.id == q }) else { return }
+        quality = q
+        UserDefaults.standard.set(q, forKey: "audioQuality")
+        // 已解析的链接是旧音质，清掉让下次播放按新音质重新解析（缓存也按音质分开存）；
+        // 正在播的这首不打断，暂停后恢复仍走已加载的播放器同位置继续
+        for i in queue.indices { queue[i].url = nil }
+    }
     // 被其他软件打断（来电/其他播放器抢音频/耳机拔出）时，playing 必须跟着真停，
     // 所有播放按钮和灵动岛都读 playing，不许假装在播
     private func registerAudioObservers() {
@@ -268,7 +300,8 @@ func hex(_ s:String)->Color{
             Task { @MainActor in
                 guard let self = self else { return }
                 self.wasPlayingBeforeInterruption = false
-                self.av?.pause(); self.av = nil; self.loadedURL = ""
+                self.finishFade()
+                self.av?.pause(); self.av = nil; self.loadedURL = ""; self.loadedSongId = ""
                 self.playing = false; self.timer?.invalidate(); self.lyricTask?.cancel()
                 self.syncLiveActivity()
             }
@@ -292,11 +325,24 @@ func hex(_ s:String)->Color{
         if reason == .oldDeviceUnavailable, playing { pause() }
     }
     private func systemPause() {
+        // 记下被打断的歌和位置，恢复点播放时继续这首同位置，不跳下一首
+        if let cur = song {
+            interruptedSongId = cur.id
+            let t = av?.currentTime().seconds ?? 0
+            interruptedPosition = (t.isFinite && t > 0) ? t : progress * duration
+        }
+        finishFade()
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel()
         syncLiveActivity()
     }
+    // 当前是不是在恢复被占用/打断的那首：是的话失败也不许自动跳下一首，
+    // 停在当前歌让用户再点播放重试（自动跳歌只用于正常播放解析失败）
+    private var resumingInterrupted: Bool {
+        !interruptedSongId.isEmpty && song?.id == interruptedSongId
+    }
     // 解析不到/链接播不了时自动跳下一首（最多连跳 5 首），整张待放不卡在一首上
     private func autoSkipAfterFailure() -> Bool {
+        guard !resumingInterrupted else { return false }
         guard queue.count > 1, autoSkipCount < min(5, queue.count - 1) else { return false }
         autoSkipCount += 1
         msg = "这首播不了，自动下一首…"
@@ -312,8 +358,9 @@ func hex(_ s:String)->Color{
             Task { @MainActor in
                 guard let self = self, self.playing, self.av?.currentItem === item else { return }
                 if !self.autoSkipAfterFailure() {
+                    self.finishFade()
                     self.playing = false
-                    self.msg = "这首播不了，换一首试试"
+                    self.msg = self.resumingInterrupted ? "当前歌曲恢复失败，点播放再试" : "这首播不了，换一首试试"
                     self.syncLiveActivity()
                 }
             }
@@ -329,7 +376,7 @@ func hex(_ s:String)->Color{
     // 灵动岛切歌后新歌还在解析/缓冲、没真正出过声时 rate 也是 0，那不是被占用，
     // 必须 playerDidPlay 为真才判定，避免进 App 看到「被占用」误报
     private func checkPlayerStopped(_ player: AVPlayer) {
-        if player.rate > 0 { playerDidPlay = true; autoSkipCount = 0 }
+        if player.rate > 0 { playerDidPlay = true; autoSkipCount = 0; interruptedSongId = "" }
         guard playing, playerDidPlay, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
         guard player.currentItem?.status == .readyToPlay else { return }
         guard Date().timeIntervalSince(lastPlayAt) > 2.5 else { return }
@@ -492,8 +539,8 @@ func hex(_ s:String)->Color{
             msg = errors.isEmpty ? "歌单里没有可播的歌曲，先去歌单选一首" : "随机选歌失败：\(errors[0])"
         }
     }
-    func skipNext() { autoSkipCount = 0; playing = true; next() }
-    func skipPrev() { autoSkipCount = 0; playing = true; prev() }
+    func skipNext() { autoSkipCount = 0; interruptedSongId = ""; playing = true; next() }
+    func skipPrev() { autoSkipCount = 0; interruptedSongId = ""; playing = true; prev() }
     // 灵动岛按钮在后台唤起 App：intent 必须等到真出声再返回，否则系统把
     // App 挂起，音源解析 Task 被冻住，切了歌却不播放
     func skipNextAndWait() async { skipNext(); await waitPlaybackStart() }
@@ -512,7 +559,7 @@ func hex(_ s:String)->Color{
     }
     func playAt(_ i: Int) {
         guard queue.indices.contains(i) else { return }
-        autoSkipCount = 0
+        autoSkipCount = 0; interruptedSongId = ""
         index = i; playing = true; restart()
     }
     // 播放器真实时间（progress 是 0.1 秒定时器刷的，拿它算歌词会慢一拍）
@@ -526,7 +573,7 @@ func hex(_ s:String)->Color{
     }
     func playSong(_ s: Song, all: [Song]? = nil, playlist: PlaylistInfo? = nil, playlistName: String? = nil) {
         launchRandomAvailable = false
-        autoSkipCount = 0
+        autoSkipCount = 0; interruptedSongId = ""
         if let all = all, !all.isEmpty {
             queue = all
             index = all.firstIndex(where: { $0.id == s.id }) ?? 0
@@ -541,9 +588,50 @@ func hex(_ s:String)->Color{
             currentPlaylistInfo = nil; currentPlaylistName = ""
             queue.append(s); index = queue.count - 1
         }
-        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
+        progress = 0; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        handoffForCrossfade()
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
+    }
+    // 切歌时旧播放器先不硬停：过渡开着且旧歌真在出声，就留作淡出层，
+    // 等新歌开始播时淡出（解析期间旧歌继续播，不留空档）；否则直接停
+    private func handoffForCrossfade() {
+        let vol = av?.volume ?? 1
+        finishFade()
+        if crossfadeSec > 0, playing, let old = av, old.rate > 0 {
+            old.volume = vol
+            outgoing = old
+        } else {
+            av?.pause()
+        }
+        av = nil
+    }
+    // 立即结束淡出：停掉淡出层，当前播放器音量恢复满格
+    private func finishFade() {
+        fadeTask?.cancel(); fadeTask = nil
+        outgoing?.pause(); outgoing = nil
+        av?.volume = 1
+    }
+    // 新歌已开始播：旧歌在过渡时长内淡出、新歌淡入，淡完停旧歌
+    private func beginCrossfade() {
+        guard let old = outgoing, let cur = av, crossfadeSec > 0 else { finishFade(); return }
+        fadeTask?.cancel()
+        let steps = max(1, crossfadeSec * 20)
+        let oldStart = old.volume
+        cur.volume = 0
+        fadeTask = Task { [weak self] in
+            for i in 1...steps {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if Task.isCancelled { return }
+                let f = Float(i) / Float(steps)
+                old.volume = oldStart * (1 - f)
+                cur.volume = f
+            }
+            old.pause()
+            cur.volume = 1
+            if self?.outgoing === old { self?.outgoing = nil }
+            self?.fadeTask = nil
+        }
     }
     func play() { playAttempt(retry: 0) }
     private func playAttempt(retry: Int) {
@@ -564,43 +652,67 @@ func hex(_ s:String)->Color{
                 }
                 return
             }
+            // 被占用暂停：记下当前歌和位置，再点播放继续这首同位置，不跳下一首
+            interruptedSongId = cur.id
+            let t = av?.currentTime().seconds ?? 0
+            interruptedPosition = (t.isFinite && t > 0) ? t : progress * duration
+            finishFade()
             playing = false; timer?.invalidate(); lyricTask?.cancel()
             msg = "音频被其他应用占用，已暂停"
             syncLiveActivity(); return
         }
-        if let local = SongCache.shared.localURL(for: cur) {
+        // 恢复被占用/打断的当前歌：已加载的播放器还在就同位置直接续播，
+        // 不重新解析、不换链接；播放器被清掉/链接坏了就按记下的位置重新加载这首
+        if resumingInterrupted, pendingSeek == nil, interruptedPosition > 0 {
+            pendingSeek = interruptedPosition
+        }
+        if let av = av, loadedSongId == cur.id, !loadedURL.isEmpty,
+           av.currentItem?.status != .failed {
+            let remain = duration - av.currentTime().seconds
+            if !remain.isFinite || remain > 1.0 {
+                pendingSeek = nil
+                start(url: loadedURL)
+                return
+            }
+        }
+        if let local = SongCache.shared.localURL(for: cur, quality: quality) {
             start(url: local.absoluteString)
         } else if let u = cur.url, !u.isEmpty {
             start(url: u)
-            SongCache.shared.cache(song: cur, from: u)
+            SongCache.shared.cache(song: cur, from: u, quality: quality)
         } else {
             playing = true; msg = "音源解析中…"; syncLiveActivity()
             let targetId = cur.id
             Task {
                 do {
-                    let u = try await SourceEngine.shared.resolve(song: cur, sources: sources)
+                    let r = try await SourceEngine.shared.resolve(song: cur, sources: sources, quality: self.quality)
                     guard self.song?.id == targetId else { return }
+                    let u = r.url
                     self.queue[self.index].url = u
-                    SongCache.shared.cache(song: cur, from: u)
+                    SongCache.shared.cache(song: cur, from: u, quality: r.quality)
                     self.msg = ""
                     if self.playing { self.start(url: u) } else { self.syncLiveActivity() }
                 } catch {
                     guard self.song?.id == targetId else { return }
-                    // 这首解析不到别停在那不动：待放里还有歌就自动跳下一首继续播
+                    // 正常播放解析不到才自动跳下一首；恢复被占用/打断的当前歌
+                    // 解析失败也停在这首，点播放再试，不许跳歌
                     if self.autoSkipAfterFailure() { return }
+                    self.finishFade()
                     self.playing = false
                     self.syncLiveActivity()
-                    self.msg = "解析不到播放链接：\((error as? APIError)?.msg ?? error.localizedDescription)"
+                    self.msg = self.resumingInterrupted
+                        ? "当前歌曲恢复失败，点播放再试"
+                        : "解析不到播放链接：\((error as? APIError)?.msg ?? error.localizedDescription)"
                 }
             }
         }
     }
     private func start(url: String) {
         guard let u = URL(string: url) else { playing = false; msg = "播放链接不对"; return }
-        if av == nil || loadedURL != url {
-            av?.pause()
+        if av == nil || loadedURL != url || av?.currentItem?.status == .failed {
+            if av !== outgoing { av?.pause() }
             av = AVPlayer(playerItem: AVPlayerItem(url: u))
-            loadedURL = url; playerDidPlay = false
+            loadedURL = url; loadedSongId = song?.id ?? ""; playerDidPlay = false
             if let player = av { observePlayer(player) }
         }
         if let target = pendingSeek {
@@ -610,10 +722,13 @@ func hex(_ s:String)->Color{
         }
         lastPlayAt = Date(); msg = ""
         av?.play(); playing = true; startTimer(); syncLiveActivity()
+        // 新歌出声的同时旧歌淡出（没有淡出层时 finishFade 只恢复音量）
+        if outgoing != nil { beginCrossfade() } else { av?.volume = 1 }
     }
     func pause() {
         sessionRetryTask?.cancel(); sessionRetryTask = nil
         wasPlayingBeforeInterruption = false
+        finishFade()
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
     }
     func seek(_ p: Double) {
@@ -690,9 +805,10 @@ func hex(_ s:String)->Color{
         }
     }
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
-    func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
+    func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
     private func restart() {
-        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
+        progress = 0; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
@@ -702,14 +818,19 @@ func hex(_ s:String)->Color{
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
-                if av.rate > 0 { s.playerDidPlay = true; s.autoSkipCount = 0 }
+                if av.rate > 0 { s.playerDidPlay = true; s.autoSkipCount = 0; s.interruptedSongId = "" }
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
                 if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
                 if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
-                if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0,
-                   t >= item.duration.seconds - 0.3 { s.autoNext() }
+                if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0 {
+                    // 过渡开着就提前过渡时长切下一首，两首重叠淡入淡出；
+                    // 顺序播放最后一首不提前切，播完正常停
+                    let hasNext = s.repeatMode == 1 || s.shuffle || s.repeatMode == 2 || s.index < s.queue.count - 1
+                    let lead = (s.crossfadeSec > 0 && hasNext) ? Double(s.crossfadeSec) : 0.3
+                    if t >= item.duration.seconds - lead { s.autoNext() }
+                }
             }
         }
     }
@@ -2166,6 +2287,21 @@ struct SettingsView: View {
                     Toggle("允许和其他应用同时播放",isOn:Binding(get:{ p.mixWithOthers },set:{ p.setMixWithOthers($0) }))
                     Text("开着时 C Music 和其他应用的声音一起播，互不打断；关掉时播放会暂停其他应用。切换立即生效。")
                         .font(.caption).foregroundStyle(.secondary)
+                    Picker("歌曲切换过渡", selection: Binding(get: { p.crossfadeSec }, set: { p.setCrossfade($0) })) {
+                        Text("关").tag(0)
+                        ForEach(1...8, id: \.self) { sec in
+                            Text("\(sec) 秒").tag(sec)
+                        }
+                    }
+                    Text("切歌时上一首淡出、下一首淡入，重叠过渡。关掉就是直接切。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Picker("音质", selection: Binding(get: { p.quality }, set: { p.setQuality($0) })) {
+                        ForEach(Player.qualityOptions, id: \.id) { opt in
+                            Text(opt.label).tag(opt.id)
+                        }
+                    }
+                    Text("按所选音质解析播放链接，所选音质拿不到时自动降级到能播的音质。正在播的歌不打断，下一首起生效；缓存按音质分开存。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
                     Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
@@ -2849,7 +2985,10 @@ struct PlaylistDetailView: View {
 
 // MARK: - 音源解析播放链接（lx on request 处理器，action musicUrl）
 extension SourceEngine {
-    func resolve(song: Song, sources: [String]) async throws -> String {
+    // quality：所选音质（128k/320k/flac）。按所选请求，拿不到自动降级
+    // （flac -> 320k -> 128k），降级只在快速失败时下探，超时不叠加等待
+    // 返回链接和实际拿到的音质（降级后可能是低一档），缓存按实际音质存
+    func resolve(song: Song, sources: [String], quality: String = "320k") async throws -> (url: String, quality: String) {
         let enabled = sources.filter { entry in
             let parts = entry.split(separator: "|").map(String.init)
             return parts.count < 4 || parts[3] != "0"
@@ -2869,16 +3008,22 @@ extension SourceEngine {
                     }
                     loadedLink = parts[1]
                 }
-                // 脚本内部已做音质降级（320k 全灭自动下探 128k），只调一次，避免两档各等一轮
-                do {
-                    return try await callHandler(song: song, quality: "320k", timeoutSec: 18)
-                } catch {
-                    let m = (error as? APIError)?.msg ?? error.localizedDescription
-                    lastErr = "\(name)：\(m)"
-                    if !m.contains("超时") {
-                        // 快速失败时立刻重试一次：脚本已把坏线路冷却，第二遍通常很快
-                        do { return try await callHandler(song: song, quality: "320k", timeoutSec: 12) }
-                        catch { lastErr = "\(name)：\((error as? APIError)?.msg ?? error.localizedDescription)" }
+                // 按所选音质请求；快速失败先同音质重试一次（脚本已把坏线路
+                // 冷却，第二遍通常很快），还不行就降一档再试，直到 128k。
+                // 超时不降级叠加等待，避免一首歌等好几轮
+                var ladder = ["flac", "320k", "128k"]
+                if let i = ladder.firstIndex(of: quality) { ladder = Array(ladder[i...]) }
+                for (step, q) in ladder.enumerated() {
+                    do {
+                        return (url: try await callHandler(song: song, quality: q, timeoutSec: step == 0 ? 18 : 12), quality: q)
+                    } catch {
+                        let m = (error as? APIError)?.msg ?? error.localizedDescription
+                        lastErr = "\(name)：\(m)"
+                        if m.contains("超时") { break }
+                        if step == 0 {
+                            do { return (url: try await callHandler(song: song, quality: q, timeoutSec: 12), quality: q) }
+                            catch { lastErr = "\(name)：\((error as? APIError)?.msg ?? error.localizedDescription)" }
+                        }
                     }
                 }
             } catch {
@@ -2895,8 +3040,8 @@ extension SourceEngine {
             "albumName": song.album, "album": song.album, "albumId": "", "source": song.source,
             "interval": song.durationSec > 0 ? String(format: "%d:%02d", Int(song.durationSec) / 60, Int(song.durationSec) % 60) : "",
             "img": song.img, "picUrl": song.img,
-            "types": [["type": "320k", "size": ""], ["type": "128k", "size": ""]],
-            "_types": ["320k": ["size": ""], "128k": ["size": ""]],
+            "types": [["type": "flac", "size": ""], ["type": "320k", "size": ""], ["type": "128k", "size": ""]],
+            "_types": ["flac": ["size": ""], "320k": ["size": ""], "128k": ["size": ""]],
         ]
         let infoJson = String(data: (try? JSONSerialization.data(withJSONObject: info)) ?? Data(), encoding: .utf8) ?? "{}"
         return try await withCheckedThrowingContinuation { cont in
