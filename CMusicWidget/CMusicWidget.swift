@@ -10,18 +10,25 @@ func widgetHex(_ s: String) -> Color {
 }
 
 struct CoverView: View {
-    var colors: [String]
+    var state: CMusicActivityAttributes.ContentState
     var size: CGFloat
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.22)
-            .fill(LinearGradient(colors: (colors.isEmpty ? ["7C3AED"] : colors).map(widgetHex),
-                                 startPoint: .topLeading, endPoint: .bottomTrailing))
-            .frame(width: size, height: size)
-            .overlay(
-                Image(systemName: "music.note")
-                    .font(.system(size: size * 0.42, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-            )
+        Group {
+            if let data = state.coverData, let ui = UIImage(data: data) {
+                Image(uiImage: ui).resizable().scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.22)
+                    .fill(LinearGradient(colors: (state.colors.isEmpty ? ["7C3AED"] : state.colors).map(widgetHex),
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay(
+                        Image(systemName: "music.note")
+                            .font(.system(size: size * 0.42, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    )
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
     }
 }
 
@@ -53,23 +60,47 @@ struct ProgressLine: View {
     }
 }
 
+// 上一首 / 播放暂停 / 下一首
+struct ControlsView: View {
+    var state: CMusicActivityAttributes.ContentState
+    var big: CGFloat = 30
+    var body: some View {
+        HStack(spacing: 26) {
+            Button(intent: CMusicPrevIntent()) {
+                Image(systemName: "backward.fill").font(.system(size: big * 0.72)).foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            Button(intent: CMusicPlayPauseIntent()) {
+                Image(systemName: state.playing ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: big)).foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            Button(intent: CMusicNextIntent()) {
+                Image(systemName: "forward.fill").font(.system(size: big * 0.72)).foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
 struct LockScreenView: View {
     var state: CMusicActivityAttributes.ContentState
     var body: some View {
-        HStack(spacing: 12) {
-            CoverView(colors: state.colors, size: 52)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(state.title).font(.headline).lineLimit(1)
-                Text(state.album.isEmpty ? state.artist : "\(state.artist) · \(state.album)")
-                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                ProgressLine(state: state)
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                CoverView(state: state, size: 52)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(state.title).font(.headline).lineLimit(1)
+                    Text(state.album.isEmpty ? state.artist : "\(state.artist) · \(state.album)")
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    if !state.lyric.isEmpty {
+                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    }
+                }
+                Spacer()
             }
-            Button(intent: CMusicPlayPauseIntent()) {
-                Image(systemName: state.playing ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
+            ProgressLine(state: state)
+            ControlsView(state: state, big: 34)
         }
         .padding(14)
         .activityBackgroundTint(widgetHex(state.colors.first ?? "312E81").opacity(0.55))
@@ -84,16 +115,11 @@ struct CMusicLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    CoverView(colors: context.state.colors, size: 44)
+                    CoverView(state: context.state, size: 44)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Button(intent: CMusicPlayPauseIntent()) {
-                        Image(systemName: context.state.playing ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 4)
+                    StateIcon(playing: context.state.playing)
+                        .padding(.trailing, 6)
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 1) {
@@ -102,11 +128,19 @@ struct CMusicLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    ProgressLine(state: context.state)
-                        .padding(.horizontal, 4)
+                    VStack(spacing: 7) {
+                        if !context.state.lyric.isEmpty {
+                            Text(context.state.lyric)
+                                .font(.caption).foregroundStyle(.white.opacity(0.9))
+                                .lineLimit(1).multilineTextAlignment(.center)
+                        }
+                        ControlsView(state: context.state, big: 32)
+                        ProgressLine(state: context.state)
+                    }
+                    .padding(.horizontal, 4)
                 }
             } compactLeading: {
-                CoverView(colors: context.state.colors, size: 22)
+                CoverView(state: context.state, size: 22)
             } compactTrailing: {
                 StateIcon(playing: context.state.playing)
             } minimal: {
