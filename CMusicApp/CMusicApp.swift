@@ -419,13 +419,13 @@ final class EQTapContext {
                 c.process(frames: Int(numberFramesOut.pointee), bufferList: bufferListInOut)
             }
         )
-        var tap: Unmanaged<MTAudioProcessingTap>?
+        var tap: MTAudioProcessingTap?
         let status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
         guard status == noErr, let tap = tap else {
             Unmanaged<EQTapContext>.fromOpaque(opaque).release()
             return nil
         }
-        return tap.takeRetainedValue()
+        return tap
     }
 }
 
