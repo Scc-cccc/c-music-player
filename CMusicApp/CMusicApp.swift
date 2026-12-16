@@ -608,6 +608,11 @@ final class EQTapContext {
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
+    // 定时关闭（睡眠定时器）：选时长，到点淡出暂停。0 = 关；只在本次运行有效，
+    // 不跨重启（重启后自动关，避免隔天莫名暂停）
+    @Published var sleepMinutes = 0
+    @Published var sleepEndText = ""
+    private var sleepTask: Task<Void, Never>? = nil
     // 自定义背景：default = 封面取色，image / video = 相册选的图片/视频（文件存 App 支持目录，
     // 模式和文件名存本地，重启保留；设置里可恢复默认）
     @Published var bgMode: String = UserDefaults.standard.string(forKey: "bgMode") ?? "default"
@@ -1463,6 +1468,33 @@ final class EQTapContext {
         wasPlayingBeforeInterruption = false
         finishFade()
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
+    }
+    // 定时关闭：设置里选时长后调用；到点先 3 秒淡出再暂停，音量恢复，
+    // 下次点播放正常出声。改选/关闭会取消上一轮计时
+    func applySleepTimer() {
+        sleepTask?.cancel(); sleepTask = nil
+        guard sleepMinutes > 0 else { sleepEndText = ""; return }
+        let mins = sleepMinutes
+        let end = Date().addingTimeInterval(Double(mins) * 60)
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        sleepEndText = f.string(from: end)
+        msg = "定时关闭：\(mins) 分钟后（\(sleepEndText)）暂停播放"
+        sleepTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(mins) * 60 * 1_000_000_000)
+            if Task.isCancelled { return }
+            // 淡出 3 秒再暂停，不突然断声
+            for i in 1...10 {
+                if Task.isCancelled { return }
+                self.av?.volume = 1 - Float(i) / 10
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            if Task.isCancelled { self.av?.volume = 1; return }
+            self.pause()
+            self.av?.volume = 1
+            self.sleepMinutes = 0
+            self.sleepEndText = ""
+            self.msg = "定时关闭时间到，已暂停播放"
+        }
     }
     func seek(_ p: Double) {
         progress = min(1, max(0, p))
@@ -3634,6 +3666,18 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("悬浮歌词（灵动岛/锁屏）", isOn: $p.floatingLyrics)
                         .onChange(of: p.floatingLyrics) { _, _ in p.applyFloatingLyrics() }
+                    Picker("定时关闭", selection: $p.sleepMinutes) {
+                        Text("关闭").tag(0)
+                        ForEach([5, 10, 15, 20, 30, 45, 60, 90, 120], id: \.self) { mins in
+                            Text("\(mins) 分钟").tag(mins)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: p.sleepMinutes) { _, _ in p.applySleepTimer() }
+                    Text(p.sleepMinutes > 0 && !p.sleepEndText.isEmpty
+                         ? "已设定：\(p.sleepEndText) 淡出暂停播放。改选时长重新计时，选「关闭」取消。"
+                         : "选时长后开始计时，到点淡出暂停播放（睡眠定时器）。只在本次打开 App 期间有效，重启后自动关闭。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Text("退出 App 后在灵动岛和锁屏显示实时歌词（长按灵动岛展开看当前句）。iOS 不允许第三方 App 在其他 App 上方悬浮窗，灵动岛/锁屏就是系统给的悬浮位置。关掉后灵动岛/锁屏只显示歌名歌手和播放按钮。需要在系统设置里允许 C Music 的实时活动。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -3854,6 +3898,24 @@ struct SettingsView: View {
             UserDefaults.standard.set(p.sources,forKey:"sources")
             msg="导入成功：\(name)，支持 \(plats.joined(separator:"、"))"
         case .failure(let e):
+            // 云更新聚合脚本（lx-music-cloud）上游生成有 bug：成员代码里的
+            // $' 等字符被替换展开，整个文件语法损坏，任何播放器都跑不起来。
+            // 但仓库 manifest 里有成员清单，成员脚本本身是好的——拆开逐个导入
+            if script.contains("lx-music-cloud") || trimmed.contains("lx-music-cloud") {
+                msg="聚合脚本本身损坏，改拆成员音源导入中…"
+                let entries = await CloudSourceImport.memberEntries(link: trimmed)
+                if !entries.isEmpty {
+                    for entry in entries {
+                        let linkPart = entry.split(separator: "|").map(String.init)[1]
+                        p.sources.removeAll{ $0.contains("|\(linkPart)|") }
+                        p.sources.append(entry)
+                    }
+                    UserDefaults.standard.set(p.sources,forKey:"sources")
+                    let names = entries.map{ $0.split(separator: "|").map(String.init).first ?? "" }
+                    msg="聚合脚本上游生成损坏（语法错误），已拆开导入 \(entries.count) 个成员音源：\(names.joined(separator:"、"))。播放时按顺序逐个解析。"
+                    return
+                }
+            }
             msg="脚本运行报错：\(e)"
         }
     }
@@ -3871,6 +3933,57 @@ struct SettingsView: View {
             }
         }
         return nil
+    }
+}
+
+// 云更新聚合源（lx-music-cloud）兜底：聚合文件上游生成损坏时，
+// 读同仓库 manifest.json 的成员清单，把成员脚本逐个下载验证后导入
+enum CloudSourceImport {
+    static func memberEntries(link: String) async -> [String] {
+        // 从导入链接推出仓库根（jsdelivr 优先，国内 raw 不通）
+        var bases: [String] = []
+        if let r = link.range(of: "cdn.jsdelivr.net/gh/") {
+            let rest = String(link[r.upperBound...])   // owner/repo@branch/path
+            let parts = rest.split(separator: "/").map(String.init)
+            if parts.count >= 2 { bases.append("https://cdn.jsdelivr.net/gh/\(parts[0])/\(parts[1])/") }
+        }
+        if link.contains("raw.githubusercontent.com/") {
+            let rest = link.replacingOccurrences(of: "https://raw.githubusercontent.com/", with: "")
+            let parts = rest.split(separator: "/").map(String.init)
+            if parts.count >= 3 {
+                bases.append("https://cdn.jsdelivr.net/gh/\(parts[0])/\(parts[1])@\(parts[2])/")
+                bases.append("https://raw.githubusercontent.com/\(parts[0])/\(parts[1])/\(parts[2])/")
+            }
+        }
+        if bases.isEmpty {
+            bases = ["https://cdn.jsdelivr.net/gh/moxi5445/lx-music-cloud@main/"]
+        }
+        var manifest: [String: Any]? = nil
+        var usedBase = ""
+        for base in bases {
+            guard let url = URL(string: base + "manifest.json") else { continue }
+            var req = URLRequest(url: url); req.timeoutInterval = 15
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["sources"] != nil {
+                manifest = obj; usedBase = base; break
+            }
+        }
+        guard let sources = manifest?["sources"] as? [[String: Any]] else { return [] }
+        var entries: [String] = []
+        for m in sources {
+            let file = (m["f"] as? String) ?? ""
+            let name = (m["n"] as? String) ?? "未命名音源"
+            let ver = (m["v"] as? String) ?? ""
+            guard !file.isEmpty else { continue }
+            let memberLink = usedBase + file
+            guard let script = try? await SourceDownload.fetch(memberLink) else { continue }
+            if case .success(let plats) = await SourceEngine.shared.load(script: script, name: name) {
+                entries.append("\(name)\(ver.isEmpty ? "" : " \(ver)")|\(memberLink)|支持：\(plats.joined(separator: "、"))")
+            }
+        }
+        return entries
     }
 }
 
@@ -3895,6 +4008,7 @@ final class SourceEngine {
                 guard let ctx=JSContext() else{ finish(.failure("JS 引擎初始化失败")); return }
                 self.contexts.append(ctx)
                 var initedPlats:[String]?
+                var jsError = ""
                 let sendBlock:@convention(block)(String,String)->Void={ event,payload in
                     if event=="inited",
                        let d=payload.data(using:.utf8),
@@ -3958,44 +4072,104 @@ final class SourceEngine {
                 ctx.setObject(b64dec,forKeyedSubscript:"__b64dec" as NSString)
                 let logBlock:@convention(block)(String)->Void={ line in self.logLine("脚本：\(line)") }
                 ctx.setObject(logBlock,forKeyedSubscript:"__nativeLog" as NSString)
-                ctx.exceptionHandler={ _,ex in self.logLine("JS异常：\(ex?.toString() ?? "")") }
+                ctx.exceptionHandler={ _,ex in
+                    let m = ex?.toString() ?? ""
+                    if !m.isEmpty { jsError = m }
+                    self.logLine("JS异常：\(m)")
+                }
+                // md5 / 随机字节：不少脚本用 lx.utils.crypto，缺了会在注册前抛错
+                let md5Block:@convention(block)(String)->String={ str in
+                    Insecure.MD5.hash(data: Data(str.utf8)).map{ String(format: "%02x", $0) }.joined()
+                }
+                let randBlock:@convention(block)(Int)->[Int]={ n in
+                    (0..<max(0, min(n, 1024))).map{ _ in Int.random(in: 0...255) }
+                }
+                ctx.setObject(md5Block,forKeyedSubscript:"__nativeMd5" as NSString)
+                ctx.setObject(randBlock,forKeyedSubscript:"__nativeRandomBytes" as NSString)
+                ctx.setObject(name,forKeyedSubscript:"__scriptName" as NSString)
+                ctx.setObject(script,forKeyedSubscript:"__rawScript" as NSString)
                 let shim="""
-                var console={log:function(){__nativeLog([].slice.call(arguments).join(' '));},warn:function(){__nativeLog([].slice.call(arguments).join(' '));},error:function(){__nativeLog([].slice.call(arguments).join(' '));}};
-                var setTimeout=function(fn,ms){__nativeSetTimeout(fn,ms||0);return 0;};
-                var clearTimeout=function(){};
+                var console={log:function(){__nativeLog([].slice.call(arguments).join(' '));},info:function(){__nativeLog([].slice.call(arguments).join(' '));},warn:function(){__nativeLog([].slice.call(arguments).join(' '));},error:function(){__nativeLog([].slice.call(arguments).join(' '));},debug:function(){},group:function(){},groupEnd:function(){},time:function(){},timeEnd:function(){},table:function(){},trace:function(){},count:function(){},assert:function(){},dir:function(){}};
+                var __timers={}; var __timerSeq=0;
+                var setTimeout=function(fn,ms){ var id=++__timerSeq; __timers[id]=1;
+                  __nativeSetTimeout(function(){ if(__timers[id]){ delete __timers[id]; fn(); } },ms||0); return id; };
+                var clearTimeout=function(id){ delete __timers[id]; };
+                var setInterval=function(fn,ms){ var id=++__timerSeq; __timers[id]=1;
+                  var tick=function(){ if(!__timers[id]) return; fn(); __nativeSetTimeout(tick,ms||0); };
+                  __nativeSetTimeout(tick,ms||0); return id; };
+                var clearInterval=function(id){ delete __timers[id]; };
+                var queueMicrotask=function(fn){ Promise.resolve().then(fn); };
                 var btoa=function(s){return __b64enc(s);};
                 var atob=function(s){return __b64dec(s);};
+                var window=globalThis; var self=globalThis; var global=globalThis;
+                var navigator={userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15'};
+                var location={href:'',protocol:'https:',host:''};
+                if(typeof TextEncoder==='undefined'){
+                  globalThis.TextEncoder=function(){}; TextEncoder.prototype.encode=function(str){
+                    var u=unescape(encodeURIComponent(str)); var a=new Uint8Array(u.length);
+                    for(var i=0;i<u.length;i++) a[i]=u.charCodeAt(i); return a; };
+                  globalThis.TextDecoder=function(){}; TextDecoder.prototype.decode=function(buf){
+                    var a=new Uint8Array(buf); var s=''; for(var i=0;i<a.length;i++) s+=String.fromCharCode(a[i]);
+                    try{ return decodeURIComponent(escape(s)); }catch(e){ return s; } };
+                }
                 var __lxHandlers={};
                 var lx={
                   EVENT_NAMES:{request:'request',inited:'inited',updateAlert:'updateAlert'},
                   env:'mobile',version:'1.0.0',
-                  currentScriptInfo:{name:'\(name.replacingOccurrences(of:"'",with:""))'},
-                  on:function(n,fn){__lxHandlers[n]=fn;},
-                  send:function(n,d){__nativeSend(n,JSON.stringify(d||{}));},
+                  currentScriptInfo:{name:__scriptName,description:'',version:'',author:'',homepage:'',rawScript:__rawScript},
+                  on:function(n,fn){__lxHandlers[n]=fn; return Promise.resolve();},
+                  send:function(n,d){__nativeSend(n,JSON.stringify(d||{})); return Promise.resolve();},
                   request:function(u,o,cb){ if(typeof o==='function'){cb=o;o={};} __nativeRequest(u,JSON.stringify(o||{}),cb); },
-                  utils:{buffer:{
-                    from:function(s,enc){ return {__s:String(s),__enc:enc||'utf-8'}; },
-                    bufToString:function(buf,enc){
-                      if(enc==='base64') return __b64enc(buf.__s);
-                      if(buf.__enc==='base64') return __b64dec(buf.__s);
-                      return buf.__s;
+                  utils:{
+                    buffer:{
+                      from:function(s,enc){
+                        if(Array.isArray(s)||s instanceof Uint8Array){
+                          var str=''; for(var i=0;i<s.length;i++) str+=String.fromCharCode(s[i]&255);
+                          return {__s:str,__enc:'binary'};
+                        }
+                        return {__s:String(s),__enc:enc||'utf-8'};
+                      },
+                      bufToString:function(buf,enc){
+                        if(!buf) return '';
+                        var raw=buf.__s;
+                        if(buf.__enc==='base64') raw=__b64dec(raw);
+                        else if(buf.__enc==='hex'){ var o=''; for(var i=0;i+1<raw.length;i+=2) o+=String.fromCharCode(parseInt(raw.substr(i,2),16)); raw=o; }
+                        if(enc==='base64') return __b64enc(raw);
+                        if(enc==='hex'){ var h=''; for(var j=0;j<raw.length;j++){ var c=raw.charCodeAt(j).toString(16); h+=(c.length<2?'0':'')+c; } return h; }
+                        return raw;
+                      }
+                    },
+                    crypto:{
+                      md5:function(s){ return __nativeMd5(String(s)); },
+                      randomBytes:function(n){ return __nativeRandomBytes(n||16); }
                     }
-                  }}
+                  }
                 };
                 globalThis.lx=lx;
                 """
                 ctx.evaluateScript(shim)
                 ctx.evaluateScript(script)
-                if let ex=ctx.exception{
-                    finish(.failure("\(ex)")); return
+                // 语法错误时脚本一句都没跑、永远不会 inited，立刻如实报错，
+                // 不要误报成「没收到 inited」（云更新聚合源生成坏了就是这种）
+                if initedPlats == nil, jsError.contains("SyntaxError") {
+                    finish(.failure("脚本本身有语法错误，跑不起来：\(jsError)")); return
                 }
-                // 有些脚本异步 inited，轮询等它，到了立刻返回，最多等 1.5 秒
+                if let ex=ctx.exception, initedPlats == nil, jsError.isEmpty {
+                    jsError = "\(ex)"
+                }
+                // 有些脚本先发网络请求再 inited，轮询等它，到了立刻返回，
+                // 最多等 8 秒（旧版 1.5 秒，慢脚本会被误判导入失败）
                 func poll(_ left: Int) {
                     if let plats = initedPlats, !plats.isEmpty { finish(.success(plats)); return }
-                    if left <= 0 { finish(.failure("脚本跑起来了但没回报支持平台（没收到 inited）")); return }
+                    if left <= 0 {
+                        finish(.failure(jsError.isEmpty
+                            ? "脚本跑起来了但没回报支持平台（没收到 inited，等了 8 秒）"
+                            : "脚本报错且没回报支持平台：\(jsError)"))
+                        return
+                    }
                     self.queue.asyncAfter(deadline: .now() + 0.1) { poll(left - 1) }
                 }
-                poll(15)
+                poll(80)
             }
         }
     }
@@ -4411,9 +4585,32 @@ enum PlatformAPI {
         }
         throw APIError(msg: "汽水接口被拒（\(errs.joined(separator: "；"))）。登录可能过期，账号页退出汽水重新扫码登录再试")
     }
+    // 汽水封面字段 url_cover = {urls: [CDN 前缀], uri: 路径}，完整地址要
+    // urls[0] + uri 拼起来（只拿 urls[0] 是个不完整前缀，图加载不出来，
+    // 这就是歌单封面没显示的原因）。也兼容 cover/cover_url 等字段和
+    // 字符串/数组/字典多种形态
+    static func sodaPickUrl(_ v: Any?) -> String {
+        if let s = v as? String { return s.hasPrefix("http") ? s : "" }
+        if let arr = v as? [String] { return arr.first { $0.hasPrefix("http") } ?? "" }
+        if let d = v as? [String: Any] {
+            let uri = str(d["uri"])
+            if let urls = d["urls"] as? [String], let first = urls.first, !first.isEmpty {
+                if uri.hasPrefix("http") { return uri }
+                return first + uri
+            }
+            for k in ["url", "uri", "template", "cover_url", "url_cover"] {
+                let u = sodaPickUrl(d[k])
+                if !u.isEmpty { return u }
+            }
+        }
+        return ""
+    }
     static func sodaCover(_ d: [String: Any]) -> String {
-        let cover = d["url_cover"] as? [String: Any] ?? [:]
-        return (cover["urls"] as? [String])?.first ?? ""
+        for k in ["url_cover", "cover", "cover_url", "coverURL", "pic", "img", "image"] {
+            let u = sodaPickUrl(d[k])
+            if !u.isEmpty { return u }
+        }
+        return ""
     }
     static func sodaPlaylistList(_ obj: [String: Any]) -> [[String: Any]] {
         var list = dicts(obj["playlists"])
@@ -4422,9 +4619,17 @@ enum PlatformAPI {
         if list.isEmpty { list = dicts(obj["items"]) }
         // 有的接口每项包一层 entity.playlist，剥出来
         return list.map { d in
-            if let pl = (d["entity"] as? [String: Any])?["playlist"] as? [String: Any] { return pl }
-            if let pl = d["playlist"] as? [String: Any], str(d["id"]).isEmpty { return pl }
-            return d
+            // 剥 entity.playlist / playlist 包装时把外层字段并进来
+            // （封面/计数可能在外层，剥掉就没封面了），内层同名字段优先
+            var inner: [String: Any]? = nil
+            if let pl = (d["entity"] as? [String: Any])?["playlist"] as? [String: Any] { inner = pl }
+            else if let pl = d["playlist"] as? [String: Any], str(d["id"]).isEmpty { inner = pl }
+            guard var pl = inner else { return d }
+            for (k, v) in d where pl[k] == nil && k != "entity" && k != "playlist" { pl[k] = v }
+            if let entity = d["entity"] as? [String: Any] {
+                for (k, v) in entity where pl[k] == nil && k != "playlist" { pl[k] = v }
+            }
+            return pl
         }.filter { !str($0["id"]).isEmpty }
     }
     static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
@@ -4473,7 +4678,8 @@ enum PlatformAPI {
                             artist: dicts(t["artists"]).map { str($0["name"]) }.joined(separator: "/"),
                             album: str(album["name"]), colors: colors("汽水"),
                             lyrics: [], platform: "汽水", source: "qs",
-                            rawId: str(t["id"]), img: sodaCover(album),
+                            rawId: str(t["id"]),
+                            img: sodaCover(album).isEmpty ? sodaCover(t) : sodaCover(album),
                             durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur),
                             addedAt: addedAt([item, entity, wrapper, t])))
         }
