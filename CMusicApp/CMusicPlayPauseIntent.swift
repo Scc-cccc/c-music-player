@@ -14,3 +14,27 @@ struct CMusicPlayPauseIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+struct CMusicNextIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "下一首"
+    static var description = IntentDescription("切换到下一首")
+
+    func perform() async throws -> some IntentResult {
+        #if CMUSIC_APP
+        await MainActor.run { Player.shared.skipNext() }
+        #endif
+        return .result()
+    }
+}
+
+struct CMusicPrevIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "上一首"
+    static var description = IntentDescription("切换到上一首")
+
+    func perform() async throws -> some IntentResult {
+        #if CMUSIC_APP
+        await MainActor.run { Player.shared.skipPrev() }
+        #endif
+        return .result()
+    }
+}
