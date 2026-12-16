@@ -1,4 +1,6 @@
 import SwiftUI
+import ActivityKit
+import UIKit
 import AVFoundation
 import JavaScriptCore
 import WebKit
@@ -24,17 +26,21 @@ func hex(_ s:String)->Color{
 
 
 @MainActor final class Player: ObservableObject {
+    static let shared = Player()
     @Published var queue: [Song] = []
     @Published var index = 0
     @Published var playing = false
     @Published var progress: Double = 0
     @Published var msg = ""
+    @Published var coverColors: [String] = []
+    private var colorCache: [String: [String]] = [:]
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
     private var av: AVPlayer?
     private var loadedURL = ""
     private var timer: Timer?
+    private var liveActivity: Activity<CMusicActivityAttributes>?
     static func loadFavSongs() -> [Song] {
         guard let d = UserDefaults.standard.data(forKey: "favSongs"),
               let v = try? JSONDecoder().decode([Song].self, from: d) else { return [] }
@@ -56,16 +62,17 @@ func hex(_ s:String)->Color{
             queue.append(s); index = queue.count - 1
         }
         progress = 0; loadedURL = ""; av?.pause(); av = nil
+        refreshCoverColors()
         playing = true; play()
     }
     func play() {
-        guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; return }
+        guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; endLiveActivity(); return }
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
         if let u = cur.url, !u.isEmpty {
             start(url: u)
         } else {
-            playing = true; msg = "音源解析中…"
+            playing = true; msg = "音源解析中…"; syncLiveActivity()
             let targetId = cur.id
             Task {
                 do {
@@ -73,10 +80,11 @@ func hex(_ s:String)->Color{
                     guard self.song?.id == targetId else { return }
                     self.queue[self.index].url = u
                     self.msg = ""
-                    if self.playing { self.start(url: u) }
+                    if self.playing { self.start(url: u) } else { self.syncLiveActivity() }
                 } catch {
                     guard self.song?.id == targetId else { return }
                     self.playing = false
+                    self.syncLiveActivity()
                     self.msg = "解析不到播放链接：\((error as? APIError)?.msg ?? error.localizedDescription)"
                 }
             }
@@ -89,20 +97,23 @@ func hex(_ s:String)->Color{
             av = AVPlayer(playerItem: AVPlayerItem(url: u))
             loadedURL = url
         }
-        av?.play(); playing = true; startTimer()
+        av?.play(); playing = true; startTimer(); syncLiveActivity()
     }
-    func pause() { av?.pause(); playing = false; timer?.invalidate() }
+    func pause() { av?.pause(); playing = false; timer?.invalidate(); syncLiveActivity() }
     func seek(_ p: Double) {
         progress = min(1, max(0, p))
-        guard duration > 0, let av = av else { return }
-        av.seek(to: CMTime(seconds: progress * duration, preferredTimescale: 600))
+        if duration > 0, let av = av {
+            av.seek(to: CMTime(seconds: progress * duration, preferredTimescale: 600))
+        }
+        syncLiveActivity()
     }
     func next() { guard !queue.isEmpty else { return }; index = (index + 1) % queue.count; restart() }
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
         progress = 0; loadedURL = ""; av?.pause(); av = nil
-        if playing { play() }
+        refreshCoverColors()
+        if playing { play() } else { syncLiveActivity() }
     }
     private func startTimer() {
         timer?.invalidate()
@@ -115,6 +126,74 @@ func hex(_ s:String)->Color{
                    t >= item.duration.seconds - 0.3 { s.next() }
             }
         }
+    }
+    func refreshCoverColors() {
+        guard let cur = song, !cur.img.isEmpty, let url = URL(string: cur.img) else { coverColors = []; return }
+        if let cached = colorCache[cur.id] { coverColors = cached; return }
+        coverColors = []
+        let targetId = cur.id
+        Task {
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let image = UIImage(data: data) else { return }
+            let cols = Player.extractColors(image)
+            guard self.song?.id == targetId, !cols.isEmpty else { return }
+            self.colorCache[targetId] = cols
+            withAnimation(.easeInOut(duration: 2.5)) { self.coverColors = cols }
+            self.syncLiveActivity()
+        }
+    }
+    static func extractColors(_ image: UIImage) -> [String] {
+        guard let cg = image.cgImage else { return [] }
+        let side = 24
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let ctx = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8,
+                                  bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var buckets: [Int: (count: Int, r: Int, g: Int, b: Int)] = [:]
+        for i in 0..<(side * side) {
+            let r = Int(pixels[i * 4]), g = Int(pixels[i * 4 + 1]), b = Int(pixels[i * 4 + 2])
+            let key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5)
+            var cur = buckets[key] ?? (0, 0, 0, 0)
+            cur.count += 1; cur.r += r; cur.g += g; cur.b += b
+            buckets[key] = cur
+        }
+        let sorted = buckets.values.sorted { $0.count > $1.count }
+        var picked: [(Int, Int, Int)] = []
+        for bucket in sorted {
+            let r = bucket.r / bucket.count, g = bucket.g / bucket.count, b = bucket.b / bucket.count
+            let mx = max(r, g, b), mn = min(r, g, b)
+            if mx < 40 || mn > 225 { continue }
+            if mx - mn < 28, !picked.isEmpty { continue }
+            if picked.contains(where: { abs($0.0 - r) + abs($0.1 - g) + abs($0.2 - b) < 90 }) { continue }
+            let boost = mx > 0 && mx < 190 ? min(1.7, 200.0 / Double(mx)) : 1.0
+            picked.append((min(255, Int(Double(r) * boost)), min(255, Int(Double(g) * boost)), min(255, Int(Double(b) * boost))))
+            if picked.count >= 4 { break }
+        }
+        return picked.map { String(format: "%02X%02X%02X", $0.0, $0.1, $0.2) }
+    }
+    func syncLiveActivity() {
+        guard let cur = song else { endLiveActivity(); return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        var end: Date? = nil
+        if playing, duration > 0 {
+            let remain = max(0, duration * (1 - progress))
+            if remain > 0 { end = Date().addingTimeInterval(remain) }
+        }
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: progress, endDate: end)
+        if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
+        if let act = liveActivity {
+            Task { await act.update(ActivityContent(state: state, staleDate: nil)) }
+        } else {
+            liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+        }
+    }
+    func endLiveActivity() {
+        if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
+        guard let act = liveActivity else { return }
+        liveActivity = nil
+        let state = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil)
+        Task { await act.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate) }
     }
     func toggleFav(_ s: Song) {
         if favorites.contains(s.id) {
@@ -152,15 +231,23 @@ struct MeshBG: View {
 }
 
 struct Vinyl: View {
-    var song:Song; var playing:Bool
+    var song:Song; var playing:Bool; var colors:[String] = []
+    var labelColors:[String]{ colors.isEmpty ? song.colors : colors }
     @State private var angle:Double=0
     var d:CGFloat{ min(UIScreen.main.bounds.width*0.68,272) }
     var body: some View {
         ZStack{
             Circle().fill(Color.black.opacity(0.92)).frame(width:d,height:d)
-                .shadow(color:hex(song.colors.first ?? "7C3AED").opacity(0.65),radius:playing ? 36:12,y:16)
+                .shadow(color:hex(labelColors.first ?? "7C3AED").opacity(0.65),radius:playing ? 36:12,y:16)
             ForEach(0..<7,id:\.self){i in Circle().stroke(Color.white.opacity(0.08),lineWidth:1).frame(width:d*CGFloat(0.93-Double(i)*0.075),height:d*CGFloat(0.93-Double(i)*0.075))}
-            Circle().fill(LinearGradient(colors:song.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(width:d*0.41,height:d*0.41)
+            ZStack{
+                Circle().fill(LinearGradient(colors:labelColors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing))
+                if !song.img.isEmpty, let url = URL(string: song.img) {
+                    AsyncImage(url: url) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
+                    }
+                }
+            }.frame(width:d*0.41,height:d*0.41).clipShape(Circle())
             Circle().fill(Color.white).frame(width:14,height:14)
         }
         .rotationEffect(.degrees(angle))
@@ -183,19 +270,20 @@ enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,
     var id:Int{hashValue} }
 
 struct ContentView: View {
-    @StateObject var p=Player()
+    @StateObject var p=Player.shared
     @State private var sheet:Sheet?
     var body: some View {
         ZStack{
             let cur = p.song ?? emptySong
-            MeshBG(colors:cur.colors)
+            let bgColors = p.coverColors.isEmpty ? cur.colors : p.coverColors
+            MeshBG(colors:bgColors)
             VStack(spacing:10){
                 Spacer().frame(height:26)
-                Vinyl(song:cur,playing:p.playing)
+                Vinyl(song:cur,playing:p.playing,colors:bgColors)
                 VStack(spacing:5){
                     Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
-                    HStack(spacing:7){ ForEach(cur.colors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
+                    HStack(spacing:7){ ForEach(bgColors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
                         Text("封面取色").font(.caption).foregroundStyle(.white.opacity(0.6)) }
                 }
                 LyricsView(song:cur,progress:p.progress)
@@ -262,11 +350,28 @@ struct LyricsView: View {
     }
 }
 
+struct CoverImage: View {
+    var img: String; var colors: [String]; var size: CGFloat; var radius: CGFloat = 10
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius)
+                .fill(LinearGradient(colors: colors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
+            if !img.isEmpty, let url = URL(string: img) {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: radius))
+    }
+}
+
 struct SongRow: View {
     var song:Song; var p:Player; var action:()->Void
     var body: some View {
         HStack{
-            RoundedRectangle(cornerRadius:10).fill(LinearGradient(colors:song.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(width:48,height:48)
+            CoverImage(img: song.img, colors: song.colors, size: 48)
             VStack(alignment:.leading){ Text(song.title).font(.headline); Text("\(song.artist) · \(song.platform)").font(.caption).foregroundStyle(.secondary) }
             Spacer()
             Button{p.toggleFav(song)}label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}
@@ -290,7 +395,14 @@ struct LibraryView: View {
                     ScrollView{ LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:16){
                         ForEach(p.queue){ s in
                             VStack(alignment:.leading){
-                                RoundedRectangle(cornerRadius:18).fill(LinearGradient(colors:s.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(height:150)
+                                ZStack {
+                                RoundedRectangle(cornerRadius: 18).fill(LinearGradient(colors: s.colors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
+                                if !s.img.isEmpty, let url = URL(string: s.img) {
+                                    AsyncImage(url: url) { phase in
+                                        if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
+                                    }
+                                }
+                            }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 18))
                                 Text(s.album).font(.headline); Text(s.artist).font(.caption).foregroundStyle(.secondary)
                             }.onTapGesture{ p.playSong(s) }
                         } }.padding() }
@@ -661,6 +773,12 @@ final class SourceEngine {
     static let shared=SourceEngine()
     private let queue=DispatchQueue(label:"cmusic.lx")
     private var contexts:[JSContext]=[]   // 保持存活，后续解析播放链接要用
+    var loadedLink = ""
+    var requestLog: [String] = []
+    func logLine(_ line: String) {
+        requestLog.append(line)
+        if requestLog.count > 30 { requestLog.removeFirst(requestLog.count - 30) }
+    }
     enum LoadResult{ case success([String]); case failure(String) }
     func load(script:String,name:String) async -> LoadResult {
         await withCheckedContinuation{ cont in
@@ -684,19 +802,34 @@ final class SourceEngine {
                         self.queue.async{ cb.call(withArguments:["链接不对",NSNull()]) }; return
                     }
                     var req=URLRequest(url:url)
+                    var wantMs = 9000.0
+                    var isVerify = false
                     if let d=optsJson.data(using:.utf8),
                        let o=try? JSONSerialization.jsonObject(with:d) as? [String:Any]{
                         req.httpMethod=(o["method"] as? String) ?? "GET"
-                        req.timeoutInterval=((o["timeout"] as? Double) ?? 15000)/1000
+                        wantMs = (o["timeout"] as? NSNumber)?.doubleValue ?? 9000
                         if let h=o["headers"] as? [String:Any]{
-                            for (k,v) in h{ req.setValue("\(v)",forHTTPHeaderField:k) }
+                            for (k,v) in h{
+                                req.setValue("\(v)",forHTTPHeaderField:k)
+                                if k.lowercased() == "range" { isVerify = true }
+                            }
                         }
                         if let b=o["body"] as? String{ req.httpBody=b.data(using:.utf8) }
                         else if let b=o["body"]{ req.httpBody=try? JSONSerialization.data(withJSONObject:b) }
                     }
+                    if req.httpMethod == "HEAD" { isVerify = true }
+                    // 单请求限时：普通接口最多 6 秒、验真最多 3.5 秒，挂死的线路快速失败让脚本换下一条
+                    req.timeoutInterval = min(wantMs, isVerify ? 3500 : 6000) / 1000
+                    let started = Date()
+                    let host = url.host ?? urlStr
                     URLSession.shared.dataTask(with:req){ data,resp,err in
                         self.queue.async{
-                            if let err{ cb.call(withArguments:[err.localizedDescription,NSNull()]); return }
+                            let secs = String(format: "%.1f", Date().timeIntervalSince(started))
+                            if let err{
+                                self.logLine("\(host) 失败 \(secs)s：\(err.localizedDescription)")
+                                cb.call(withArguments:[err.localizedDescription,NSNull()]); return
+                            }
+                            self.logLine("\(host) \((resp as? HTTPURLResponse)?.statusCode ?? 0) \(secs)s")
                             let http=resp as? HTTPURLResponse
                             var headers:[String:String]=[:]
                             http?.allHeaderFields.forEach{ headers["\($0.key)"]="\($0.value)" }
@@ -716,8 +849,11 @@ final class SourceEngine {
                 ctx.setObject(timeoutBlock,forKeyedSubscript:"__nativeSetTimeout" as NSString)
                 ctx.setObject(b64enc,forKeyedSubscript:"__b64enc" as NSString)
                 ctx.setObject(b64dec,forKeyedSubscript:"__b64dec" as NSString)
+                let logBlock:@convention(block)(String)->Void={ line in self.logLine("脚本：\(line)") }
+                ctx.setObject(logBlock,forKeyedSubscript:"__nativeLog" as NSString)
+                ctx.exceptionHandler={ _,ex in self.logLine("JS异常：\(ex?.toString() ?? "")") }
                 let shim="""
-                var console={log:function(){},warn:function(){},error:function(){}};
+                var console={log:function(){__nativeLog([].slice.call(arguments).join(' '));},warn:function(){__nativeLog([].slice.call(arguments).join(' '));},error:function(){__nativeLog([].slice.call(arguments).join(' '));}};
                 var setTimeout=function(fn,ms){__nativeSetTimeout(fn,ms||0);return 0;};
                 var clearTimeout=function(){};
                 var btoa=function(s){return __b64enc(s);};
@@ -746,11 +882,13 @@ final class SourceEngine {
                 if let ex=ctx.exception{
                     finish(.failure("\(ex)")); return
                 }
-                // 有些脚本异步 inited，稍等一下
-                self.queue.asyncAfter(deadline:.now()+1.5){
-                    if let plats=initedPlats, !plats.isEmpty{ finish(.success(plats)) }
-                    else{ finish(.failure("脚本跑起来了但没回报支持平台（没收到 inited）")) }
+                // 有些脚本异步 inited，轮询等它，到了立刻返回，最多等 1.5 秒
+                func poll(_ left: Int) {
+                    if let plats = initedPlats, !plats.isEmpty { finish(.success(plats)); return }
+                    if left <= 0 { finish(.failure("脚本跑起来了但没回报支持平台（没收到 inited）")); return }
+                    self.queue.asyncAfter(deadline: .now() + 0.1) { poll(left - 1) }
                 }
+                poll(15)
             }
         }
     }
@@ -1117,9 +1255,7 @@ struct PlaylistsView: View {
                                 PlaylistDetailView(p: p, playlist: pl)
                             } label: {
                                 HStack {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(LinearGradient(colors: PlatformAPI.colors(pl.platform).map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
-                                        .frame(width: 48, height: 48)
+CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                                     VStack(alignment: .leading) {
                                         Text(pl.name).font(.headline)
                                         Text(pl.count > 0 ? "\(pl.count) 首" : pl.platform).font(.caption).foregroundStyle(.secondary)
@@ -1186,14 +1322,25 @@ extension SourceEngine {
             let parts = entry.split(separator: "|").map(String.init)
             guard parts.count >= 2 else { continue }
             do {
-                let script = try await SourceDownload.fetch(parts[1])
                 let name = parts[0]
-                if case .failure(let e) = await load(script: script, name: name) {
-                    lastErr = "\(name)：\(e)"; continue
+                if loadedLink != parts[1] || contexts.isEmpty {
+                    let script = try await SourceDownload.fetch(parts[1])
+                    if case .failure(let e) = await load(script: script, name: name) {
+                        lastErr = "\(name)：\(e)"; continue
+                    }
+                    loadedLink = parts[1]
                 }
-                for quality in ["320k", "128k"] {
-                    do { return try await callHandler(song: song, quality: quality) }
-                    catch { lastErr = "\(name) \(quality)：\((error as? APIError)?.msg ?? error.localizedDescription)" }
+                // 脚本内部已做音质降级（320k 全灭自动下探 128k），只调一次，避免两档各等一轮
+                do {
+                    return try await callHandler(song: song, quality: "320k", timeoutSec: 18)
+                } catch {
+                    let m = (error as? APIError)?.msg ?? error.localizedDescription
+                    lastErr = "\(name)：\(m)"
+                    if !m.contains("超时") {
+                        // 快速失败时立刻重试一次：脚本已把坏线路冷却，第二遍通常很快
+                        do { return try await callHandler(song: song, quality: "320k", timeoutSec: 12) }
+                        catch { lastErr = "\(name)：\((error as? APIError)?.msg ?? error.localizedDescription)" }
+                    }
                 }
             } catch {
                 lastErr = (error as? APIError)?.msg ?? error.localizedDescription
@@ -1201,7 +1348,7 @@ extension SourceEngine {
         }
         throw APIError(msg: lastErr.isEmpty ? "音源没返回链接" : lastErr)
     }
-    func callHandler(song: Song, quality: String) async throws -> String {
+    func callHandler(song: Song, quality: String, timeoutSec: Double = 18) async throws -> String {
         let info: [String: Any] = [
             "id": song.rawId, "songmid": song.rawId, "hash": song.hash, "media_mid": song.hash,
             "rid": song.rawId, "copyrightId": song.rawId,
@@ -1242,9 +1389,11 @@ extension SourceEngine {
                   }catch(e){ __nativeDone(String((e && e.message) || e), null); }
                 })();
                 """
+                let logStart = self.requestLog.count
                 ctx.evaluateScript(js)
-                self.queue.asyncAfter(deadline: .now() + 25) {
-                    finish(.failure(APIError(msg: "解析超时（25 秒）")))
+                self.queue.asyncAfter(deadline: .now() + timeoutSec) {
+                    let tail = self.requestLog.dropFirst(logStart).suffix(4).joined(separator: "；")
+                    finish(.failure(APIError(msg: "解析超时（\(Int(timeoutSec)) 秒）" + (tail.isEmpty ? "，脚本没发请求" : "，最近请求：\(tail)"))))
                 }
             }
         }
@@ -1259,7 +1408,7 @@ enum SourceDownload {
         var lastErr = ""
         for c in candidates {
             guard let url = URL(string: c) else { continue }
-            var req = URLRequest(url: url); req.timeoutInterval = 20
+            var req = URLRequest(url: url); req.timeoutInterval = 8
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
