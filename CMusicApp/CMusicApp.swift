@@ -16,6 +16,97 @@ struct Song: Identifiable, Codable, Hashable {
     var hash: String = ""
     var img: String = ""
     var durationSec: Double = 0
+    // 添加日期（epoch 秒）：平台歌单接口有就填，收藏时记收藏时间；没有为 nil，
+    // 排序时退回歌单原顺序（平台默认顺序本身就是添加顺序）
+    var addedAt: Double? = nil
+    // 进待放的先后序号（epoch 秒 + 位置小数），待放恢复默认顺序用
+    var queueSeq: Double? = nil
+}
+
+// 歌曲排序：默认顺序 / 添加日期 / 歌名，升降序可切换，选择存本地
+enum SongSortMode: String {
+    case original, addedDate, title
+    var label: String {
+        switch self {
+        case .original: return "默认顺序"
+        case .addedDate: return "添加日期"
+        case .title: return "歌名"
+        }
+    }
+}
+
+func sortedSongs(_ songs: [Song], mode: SongSortMode, ascending: Bool) -> [Song] {
+    let indexed = Array(songs.enumerated())
+    func finish(_ items: [(offset: Int, element: Song)]) -> [Song] { items.map { $0.element } }
+    switch mode {
+    case .original:
+        return songs
+    case .title:
+        return finish(indexed.sorted { a, b in
+            let c = a.element.title.localizedStandardCompare(b.element.title)
+            if c != .orderedSame { return ascending ? c == .orderedAscending : c == .orderedDescending }
+            let d = a.element.artist.localizedStandardCompare(b.element.artist)
+            if d != .orderedSame { return ascending ? d == .orderedAscending : d == .orderedDescending }
+            return a.offset < b.offset
+        })
+    case .addedDate:
+        // 多数歌有真实添加日期才按日期排；没有就按歌单原顺序（添加顺序）正/反排
+        let dated = songs.filter { $0.addedAt != nil }.count
+        if dated >= max(2, songs.count / 2) {
+            return finish(indexed.sorted { a, b in
+                let da = a.element.addedAt ?? 0
+                let db = b.element.addedAt ?? 0
+                if da != db { return ascending ? da < db : da > db }
+                return a.offset < b.offset
+            })
+        }
+        return ascending ? songs : Array(songs.reversed())
+    }
+}
+
+// 排序菜单：默认顺序 / 添加日期升序降序 / 歌名升序降序，选中打勾
+struct SongSortMenu: View {
+    @Binding var modeRaw: String
+    @Binding var ascending: Bool
+    var onPick: (SongSortMode, Bool) -> Void = { _, _ in }
+    private var currentLabel: String {
+        let mode = SongSortMode(rawValue: modeRaw) ?? .original
+        if mode == .original { return mode.label }
+        return mode.label + (ascending ? " ↑" : " ↓")
+    }
+    var body: some View {
+        Menu {
+            Button { pick(.original, true) } label: {
+                Label("默认顺序", systemImage: modeRaw == SongSortMode.original.rawValue ? "checkmark" : "list.number")
+            }
+            Button { pick(.addedDate, true) } label: {
+                Label("添加日期升序", systemImage: isPicked(.addedDate, true) ? "checkmark" : "calendar")
+            }
+            Button { pick(.addedDate, false) } label: {
+                Label("添加日期降序", systemImage: isPicked(.addedDate, false) ? "checkmark" : "calendar")
+            }
+            Button { pick(.title, true) } label: {
+                Label("歌名升序", systemImage: isPicked(.title, true) ? "checkmark" : "textformat")
+            }
+            Button { pick(.title, false) } label: {
+                Label("歌名降序", systemImage: isPicked(.title, false) ? "checkmark" : "textformat")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up.arrow.down")
+                Text(currentLabel).font(.caption)
+            }
+        }
+    }
+    private func isPicked(_ mode: SongSortMode, _ asc: Bool) -> Bool {
+        modeRaw == mode.rawValue && ascending == asc
+    }
+    private func pick(_ mode: SongSortMode, _ asc: Bool) {
+        Haptics.tap()
+        modeRaw = mode.rawValue
+        ascending = asc
+        onPick(mode, asc)
+    }
 }
 
 let emptySong = Song(id: "empty", title: "还没有选歌", artist: "去歌单或搜索选一首", album: "", colors: ["312E81", "7C3AED", "0EA5E9"], lyrics: [], platform: "")
@@ -230,6 +321,10 @@ func hex(_ s:String)->Color{
     // 不是被其他应用占用，不许误报打断
     private var playerDidPlay = false
     private var sessionRetryTask: Task<Void, Never>?
+    // 灵动岛强制播放：点播放/切歌强制激活音频会话并执行，不被占用状态拦住；
+    // 强制窗口内 rate 还没起来不许误判被打断暂停
+    private var forcePlayUntil = Date.distantPast
+    private var forceNextPlay = false
     private var lyricTask: Task<Void, Never>?
     // 刚进 App 还没选歌：点播放先播最近播放的歌单，没有最近记录才随机抽；
     // 选过歌后关闭，之后没歌只提示（仅限刚进 App 未选歌时）
@@ -300,6 +395,10 @@ func hex(_ s:String)->Color{
             Task { @MainActor in
                 guard let self = self else { return }
                 self.wasPlayingBeforeInterruption = false
+                if let cur = self.song {
+                    self.interruptedSongId = cur.id
+                    self.interruptedPosition = self.progress * self.duration
+                }
                 self.finishFade()
                 self.av?.pause(); self.av = nil; self.loadedURL = ""; self.loadedSongId = ""
                 self.playing = false; self.timer?.invalidate(); self.lyricTask?.cancel()
@@ -316,7 +415,7 @@ func hex(_ s:String)->Color{
             let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
             let resume = wasPlayingBeforeInterruption && shouldResume && song != nil
             wasPlayingBeforeInterruption = false
-            if resume { play() } else if playing { systemPause() } else { syncLiveActivity() }
+            if resume { forceResumeCurrent() } else if playing { systemPause() } else { syncLiveActivity() }
         }
     }
     private func handleRouteChange(reasonRaw: UInt) {
@@ -377,6 +476,8 @@ func hex(_ s:String)->Color{
     // 必须 playerDidPlay 为真才判定，避免进 App 看到「被占用」误报
     private func checkPlayerStopped(_ player: AVPlayer) {
         if player.rate > 0 { playerDidPlay = true; autoSkipCount = 0; interruptedSongId = "" }
+        // 灵动岛强制恢复窗口内：会话/播放器还在起来，rate 暂时为 0 不是被打断
+        if Date() < forcePlayUntil { return }
         guard playing, playerDidPlay, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
         guard player.currentItem?.status == .readyToPlay else { return }
         guard Date().timeIntervalSince(lastPlayAt) > 2.5 else { return }
@@ -547,17 +648,79 @@ func hex(_ s:String)->Color{
     func skipPrev() { autoSkipCount = 0; interruptedSongId = ""; playing = true; prev() }
     // 灵动岛按钮在后台唤起 App：intent 必须等到真出声再返回，否则系统把
     // App 挂起，音源解析 Task 被冻住，切了歌却不播放
-    func skipNextAndWait() async { skipNext(); await waitPlaybackStart() }
-    func skipPrevAndWait() async { skipPrev(); await waitPlaybackStart() }
-    func toggleAndWait() async {
-        toggle()
-        if playing { await waitPlaybackStart() }
+    func skipNextAndWait() async {
+        guard !queue.isEmpty else { return }
+        forcePlayUntil = Date().addingTimeInterval(8)
+        forceNextPlay = true
+        activateSessionForced()
+        skipNext()
+        await waitPlaybackStart(force: true)
     }
-    private func waitPlaybackStart() async {
+    func skipPrevAndWait() async {
+        guard !queue.isEmpty else { return }
+        forcePlayUntil = Date().addingTimeInterval(8)
+        forceNextPlay = true
+        activateSessionForced()
+        skipPrev()
+        await waitPlaybackStart(force: true)
+    }
+    // 灵动岛点播放/暂停：真正在播/缓冲才暂停；被打断停住（playing 标记还留着
+    // 但 rate 已是 0）或已暂停时，强制激活会话恢复当前歌继续播，不被占用拦
+    func toggleAndWait() async {
+        let buffering = av?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if playing, (av?.rate ?? 0) > 0 || buffering {
+            pause()
+            return
+        }
+        if playing, av == nil, interruptedSongId.isEmpty {
+            // 正在解析新歌：等它出声，别重复触发解析
+            await waitPlaybackStart(force: true)
+            return
+        }
+        forceResumeCurrent()
+        await waitPlaybackStart(force: true)
+    }
+    // 强制激活音频会话：先正常激活，失败就停用再激活，把音频抢回来；
+    // 实在激活不了也不拦播放，后面照样 av.play() 执行
+    private func activateSessionForced() {
+        let session = AVAudioSession.sharedInstance()
+        let opts: AVAudioSession.CategoryOptions = mixWithOthers ? [.mixWithOthers] : []
+        try? session.setCategory(.playback, mode: .default, options: opts)
+        do {
+            try session.setActive(true)
+        } catch {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            try? session.setCategory(.playback, mode: .default, options: opts)
+            try? session.setActive(true)
+        }
+    }
+    private func forceResumeCurrent() {
+        guard song != nil else { toggle(); return }
+        sessionRetryTask?.cancel(); sessionRetryTask = nil
+        wasPlayingBeforeInterruption = false
+        forcePlayUntil = Date().addingTimeInterval(8)
+        playing = true
+        activateSessionForced()
+        playAttempt(retry: 0, force: true)
+    }
+    private func waitPlaybackStart(force: Bool = false) async {
         let deadline = Date().addingTimeInterval(25)
+        var reforce = 0
+        var lastAssert = Date.distantPast
         while Date() < deadline {
-            if !playing { return }
             if (av?.rate ?? 0) > 0 { return }
+            if !playing {
+                // 强制恢复中途又被系统停掉：再强制拉起当前歌（最多两次），
+                // 不让灵动岛点播放没反应
+                guard force, reforce < 2, song != nil else { return }
+                reforce += 1
+                forceResumeCurrent()
+            } else if force, av != nil, Date().timeIntervalSince(lastAssert) > 1 {
+                // 还没出声就每秒重申：强制激活会话 + av.play()，直到真出声
+                lastAssert = Date()
+                activateSessionForced()
+                av?.play()
+            }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
@@ -579,8 +742,14 @@ func hex(_ s:String)->Color{
         launchRandomAvailable = false
         autoSkipCount = 0; interruptedSongId = ""
         if let all = all, !all.isEmpty {
-            queue = all
-            index = all.firstIndex(where: { $0.id == s.id }) ?? 0
+            let base = Date().timeIntervalSince1970
+            queue = all.enumerated().map { i, t -> Song in
+                var c = t
+                c.queueSeq = base + Double(i) * 0.001
+                return c
+            }
+            index = queue.firstIndex(where: { $0.id == s.id }) ?? 0
+            applySavedQueueSort()
             currentPlaylistInfo = playlist
             currentPlaylistName = playlist?.name ?? playlistName ?? ""
             saveRecentPlaylist()
@@ -590,7 +759,9 @@ func hex(_ s:String)->Color{
         } else {
             // 单曲播放（搜索等）：不算歌单，清掉上下文，不覆盖最近歌单记录
             currentPlaylistInfo = nil; currentPlaylistName = ""
-            queue.append(s); index = queue.count - 1
+            var one = s
+            one.queueSeq = Date().timeIntervalSince1970
+            queue.append(one); index = queue.count - 1
         }
         progress = 0; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
         handoffForCrossfade()
@@ -638,11 +809,17 @@ func hex(_ s:String)->Color{
         }
     }
     func play() { playAttempt(retry: 0) }
-    private func playAttempt(retry: Int) {
+    private func playAttempt(retry: Int, force: Bool = false) {
+        let force = force || forceNextPlay
+        forceNextPlay = false
         guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; endLiveActivity(); return }
         do {
             try applyAudioSession(activate: true)
         } catch {
+            // 灵动岛强制播放：会话激活失败也不拦，照样恢复/开始当前歌
+            if force {
+                activateSessionForced()
+            } else {
             // 灵动岛按钮在后台唤起 App 切歌时，激活会话偶尔瞬时失败，
             // 先隔一会儿重试两次，不要一上来就报「被占用」并暂停
             if retry < 2 {
@@ -664,6 +841,7 @@ func hex(_ s:String)->Color{
             playing = false; timer?.invalidate(); lyricTask?.cancel()
             msg = "音频被其他应用占用，已暂停"
             syncLiveActivity(); return
+            }
         }
         // 恢复被占用/打断的当前歌：已加载的播放器还在就同位置直接续播，
         // 不重新解析、不换链接；播放器被清掉/链接坏了就按记下的位置重新加载这首
@@ -731,6 +909,7 @@ func hex(_ s:String)->Color{
     }
     func pause() {
         sessionRetryTask?.cancel(); sessionRetryTask = nil
+        forcePlayUntil = Date.distantPast; forceNextPlay = false
         wasPlayingBeforeInterruption = false
         finishFade()
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
@@ -785,6 +964,39 @@ func hex(_ s:String)->Color{
             shuffle = true; repeatMode = 0
         }
         saveMode()
+    }
+    // 待放排序更换：按保存的选择重排待放（播放顺序跟着变），当前歌不丢、不断播
+    func sortQueue(mode: SongSortMode, ascending: Bool) {
+        guard queue.count > 1 else { return }
+        let curOffset = index
+        let indexed = Array(queue.enumerated())
+        let sorted: [(offset: Int, element: Song)]
+        switch mode {
+        case .original:
+            sorted = indexed.sorted { a, b in
+                let sa = a.element.queueSeq ?? Double(a.offset)
+                let sb = b.element.queueSeq ?? Double(b.offset)
+                if sa != sb { return sa < sb }
+                return a.offset < b.offset
+            }
+        case .addedDate, .title:
+            let ordered = sortedSongs(queue, mode: mode, ascending: ascending)
+            var used = Set<Int>()
+            sorted = ordered.map { song in
+                let hit = indexed.first { !used.contains($0.offset) && $0.element.id == song.id && $0.element.queueSeq == song.queueSeq } ?? indexed.first { !used.contains($0.offset) }
+                let item = hit ?? (offset: 0, element: song)
+                used.insert(item.offset)
+                return item
+            }
+        }
+        queue = sorted.map { $0.element }
+        index = sorted.firstIndex(where: { $0.offset == curOffset }) ?? 0
+    }
+    private func applySavedQueueSort() {
+        let mode = SongSortMode(rawValue: UserDefaults.standard.string(forKey: "queueSortMode") ?? "") ?? .original
+        guard mode != .original else { return }
+        let asc = UserDefaults.standard.object(forKey: "queueSortAscending") as? Bool ?? true
+        sortQueue(mode: mode, ascending: asc)
     }
     func next() {
         guard !queue.isEmpty else { return }
@@ -1002,7 +1214,10 @@ func hex(_ s:String)->Color{
         if favorites.contains(s.id) {
             favorites.remove(s.id); favSongs.removeAll { $0.id == s.id }
         } else {
-            favorites.insert(s.id); favSongs.append(s)
+            favorites.insert(s.id)
+            var fav = s
+            fav.addedAt = Date().timeIntervalSince1970
+            favSongs.append(fav)
         }
         UserDefaults.standard.set(Array(favorites), forKey: "favs")
         if let d = try? JSONEncoder().encode(favSongs) { UserDefaults.standard.set(d, forKey: "favSongs") }
@@ -1136,22 +1351,34 @@ struct ContentView: View {
     @StateObject var p=Player.shared
     @AppStorage("currentAvatarURL") private var avatarURL = ""
     @State private var sheet:Sheet?
+    // 歌词放大模式：点歌名进入，歌词放大占主要区域、黑胶缩小上移；下滑恢复
+    @State private var lyricZoom = false
     var body: some View {
         ZStack{
             let cur = p.song ?? emptySong
             let bgColors = p.coverColors.isEmpty ? cur.colors : p.coverColors
             MeshBG(colors:bgColors)
             VStack(spacing:10){
-                Spacer().frame(height:26)
+                Spacer().frame(height: lyricZoom ? 2 : 26)
                 Vinyl(song:cur,playing:p.playing,colors:bgColors)
+                    .scaleEffect(lyricZoom ? 0.42 : 1)
+                    .frame(height: lyricZoom ? 118 : min(UIScreen.main.bounds.width * 0.68, 272))
                 VStack(spacing:5){
-                    // 固定高度+单行：切歌时歌名长短/换行不改变布局高度，整页不跳
-                    Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
-                        .lineLimit(1).minimumScaleFactor(0.75).frame(height:32)
+                    // 点歌名进/出歌词放大模式；固定高度+单行，切歌时整页不跳
+                    Button {
+                        Haptics.tap()
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { lyricZoom.toggle() }
+                    } label: {
+                        Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
+                            .lineLimit(1).minimumScaleFactor(0.75).frame(height:32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(lyricZoom ? "恢复黑胶大小" : "歌词放大")
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1).minimumScaleFactor(0.8).frame(height:20)
                 }
-                LyricsView(p:p)
+                LyricsView(p:p, expanded: lyricZoom)
                     .overlay(alignment:.bottom){
                         if !p.msg.isEmpty{
                             Text(p.msg).font(.caption).foregroundStyle(.white)
@@ -1203,6 +1430,14 @@ struct ContentView: View {
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
             .padding(.trailing,16).padding(.top,6)
         }
+        .animation(.spring(response: 0.5, dampingFraction: 0.82), value: lyricZoom)
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
+            // 歌词放大时下滑恢复原样（竖向为主、幅度够大才算，不误触点歌词/拖进度）
+            guard lyricZoom, v.translation.height > 80,
+                  v.translation.height > abs(v.translation.width) * 1.5 else { return }
+            Haptics.tap()
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { lyricZoom = false }
+        })
         .onAppear{
             AccountAvatar.refreshMissing()
             // 还在播就清掉过期的占用/打断提示（灵动岛切歌后进 App 不该看到被占用）
@@ -1309,7 +1544,9 @@ enum LyricsAPI {
 
 struct LyricsView: View {
     @ObservedObject var p: Player
+    var expanded: Bool = false
     @State private var manualUntil = Date.distantPast
+    private var boxHeight: CGFloat { expanded ? max(330, UIScreen.main.bounds.height * 0.44) : 156 }
     var body: some View {
         let now = p.progress * p.duration
         let lines = p.lyricLines
@@ -1317,16 +1554,16 @@ struct LyricsView: View {
         Group {
             if lines.isEmpty {
                 Text(p.song == nil ? "" : (p.lyricMsg.isEmpty ? "暂无歌词" : p.lyricMsg))
-                    .font(.system(size: 19, weight: .bold)).foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: expanded ? 26 : 19, weight: .bold)).foregroundStyle(.white.opacity(0.5))
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 8) {
+                        LazyVStack(alignment: .leading, spacing: expanded ? 16 : 8) {
                             ForEach(lines) { line in
                                 Button { Haptics.tap(); p.seekToLyric(line) } label: {
                                     Text(line.text)
-                                        .font(.system(size: line.id == cur ? 24 : 19, weight: .bold))
+                                        .font(.system(size: line.id == cur ? (expanded ? 36 : 24) : (expanded ? 27 : 19), weight: .bold))
                                         .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
                                         .blur(radius: line.id == cur ? 0 : 0.8)
                                         .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
@@ -1339,9 +1576,9 @@ struct LyricsView: View {
                                 .id(line.id)
                             }
                         }
-                        .padding(.vertical, 56)
+                        .padding(.vertical, expanded ? 160 : 56)
                     }
-                    .frame(height: 156)
+                    .frame(height: boxHeight)
                     .mask(LinearGradient(colors: [.clear, .black, .black, .clear],
                                          startPoint: .top, endPoint: .bottom))
                     .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
@@ -1361,7 +1598,7 @@ struct LyricsView: View {
             }
         }
         // 空状态（加载中/暂无歌词）和歌词列表同高，切歌时布局不跳
-        .frame(maxWidth: .infinity, alignment: .topLeading).frame(height: 156).padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, alignment: .topLeading).frame(height: boxHeight).padding(.horizontal, 24)
         .animation(.spring(response: 0.45, dampingFraction: 0.7), value: cur)
     }
 }
@@ -1464,6 +1701,8 @@ struct LibraryView: View {
 
 struct QueueView: View {
     @ObservedObject var p:Player
+    @AppStorage("queueSortMode") private var sortModeRaw = SongSortMode.original.rawValue
+    @AppStorage("queueSortAscending") private var sortAscending = true
     var body: some View {
         NavigationStack{
             List{
@@ -1474,6 +1713,11 @@ struct QueueView: View {
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
             }.navigationTitle("待放歌单")
             .toolbar{
+                ToolbarItem(placement: .topBarTrailing) {
+                    SongSortMenu(modeRaw: $sortModeRaw, ascending: $sortAscending) { mode, asc in
+                        p.sortQueue(mode: mode, ascending: asc)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button{ Haptics.tap(); p.toggleQueueMode() }label:{
                         Image(systemName: p.shuffle ? "shuffle" : (p.repeatMode == 1 ? "repeat.1" : "repeat"))
@@ -2638,6 +2882,20 @@ enum PlatformAPI {
         default: return ["F97316", "EC4899", "7C3AED"]
         }
     }
+    // 歌曲添加日期：各平台字段名不一，挨个试；秒/毫秒都认，拿不到返回 nil
+    //（排序时退回歌单原顺序，不造假日期）
+    static func addedAt(_ dictsToScan: [[String: Any]]) -> Double? {
+        for d in dictsToScan {
+            for k in ["addTime", "addtime", "add_time", "added_at", "addedAt",
+                      "collect_time", "collectTime", "create_time", "createTime", "at"] {
+                var v = Double(int(d[k]))
+                if v <= 0 { v = Double(str(d[k])) ?? 0 }
+                if v > 100_000_000_000 { v = v / 1000 }
+                if v > 946_684_800 { return v }
+            }
+        }
+        return nil
+    }
     static func http(_ urlStr: String, cookie: String, referer: String = "", ua: String = "",
                      method: String = "GET", body: Data? = nil, headers: [String: String] = [:]) async throws -> [String: Any] {
         guard let url = URL(string: urlStr) else { throw APIError(msg: "接口地址不对") }
@@ -2712,13 +2970,19 @@ enum PlatformAPI {
             tracks = dicts((obj["result"] as? [String: Any])?["tracks"])
         }
         if tracks.isEmpty { throw APIError(msg: "网易云歌单歌曲为空（code=\(str(obj["code"]))），可能需重新登录") }
+        let plDict = (obj["playlist"] as? [String: Any]) ?? (obj["result"] as? [String: Any]) ?? [:]
+        var addedById: [String: Double] = [:]
+        for t in dicts(plDict["trackIds"]) {
+            if let v = addedAt([t]) { addedById[str(t["id"])] = v }
+        }
         return tracks.map { d in
             let al = (d["al"] as? [String: Any]) ?? (d["album"] as? [String: Any]) ?? [:]
             let ars = dicts(d["ar"] ?? d["artists"]).map { str($0["name"]) }.joined(separator: "/")
             return Song(id: "wy\(str(d["id"]))", title: str(d["name"]), artist: ars, album: str(al["name"]),
                         colors: colors("网易云"), lyrics: [], platform: "网易云",
                         source: "wy", rawId: str(d["id"]), img: str(al["picUrl"]),
-                        durationSec: Double(int(d["dt"] ?? d["duration"])) / 1000)
+                        durationSec: Double(int(d["dt"] ?? d["duration"])) / 1000,
+                        addedAt: addedById[str(d["id"])] ?? addedAt([d]))
         }
     }
 
@@ -2771,7 +3035,7 @@ enum PlatformAPI {
                         lyrics: [], platform: "QQ音乐", source: "tx", rawId: mid,
                         hash: str(file["media_mid"] ?? d["media_mid"]),
                         img: albummid.isEmpty ? "" : "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albummid).jpg",
-                        durationSec: Double(int(d["interval"])))
+                        durationSec: Double(int(d["interval"])), addedAt: addedAt([d]))
         }
     }
 
@@ -2864,7 +3128,7 @@ enum PlatformAPI {
                     colors: colors("酷狗"), lyrics: [], platform: "酷狗",
                     source: "kg", rawId: str(d["audio_id"] ?? d["album_audio_id"] ?? d["id"]), hash: hash,
                     img: str(d["cover"] ?? d["imgurl"] ?? d["album_img"]),
-                    durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur))
+                    durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur), addedAt: addedAt([d]))
     }
     static func kgTracks(_ c: String, _ id: String) async throws -> [Song] {
         if id.hasPrefix("cloudlist:") {
@@ -2937,7 +3201,8 @@ enum PlatformAPI {
                             album: str(album["name"]), colors: colors("汽水"),
                             lyrics: [], platform: "汽水", source: "qs",
                             rawId: str(t["id"]), img: sodaCover(album),
-                            durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur)))
+                            durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur),
+                            addedAt: addedAt([item, entity, wrapper, t])))
         }
         if out.isEmpty { throw APIError(msg: "汽水歌单歌曲为空") }
         return out
@@ -3008,13 +3273,23 @@ struct PlaylistDetailView: View {
     var playlist: PlaylistInfo
     @State private var tracks: [Song] = []
     @State private var msg = "加载中…"
+    @AppStorage("playlistSortMode") private var sortModeRaw = SongSortMode.original.rawValue
+    @AppStorage("playlistSortAscending") private var sortAscending = true
+    private var displayTracks: [Song] {
+        sortedSongs(tracks, mode: SongSortMode(rawValue: sortModeRaw) ?? .original, ascending: sortAscending)
+    }
     var body: some View {
         List {
             if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
-            ForEach(tracks) { s in
-                SongRow(song: s, p: p) { p.playSong(s, all: tracks, playlist: playlist) }
+            ForEach(displayTracks) { s in
+                SongRow(song: s, p: p) { p.playSong(s, all: displayTracks, playlist: playlist) }
             }
         }.navigationTitle(playlist.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                SongSortMenu(modeRaw: $sortModeRaw, ascending: $sortAscending)
+            }
+        }
         .task {
             do {
                 tracks = try await PlatformAPI.tracks(playlist)
