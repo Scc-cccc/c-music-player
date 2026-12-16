@@ -278,6 +278,12 @@ struct EQPreset: Identifiable {
     let id: String
     let label: String
     let gains: [Float]
+    // 声场参数（全景环绕/HIFI现场/演唱会现场用）：width = 立体声展宽强度，
+    // reverb = 模拟混响量，decay = 混响尾巴长度。普通均衡预设三项都是 0，
+    // 只调频段增益。注意这是声场模拟，不是真环绕声道。
+    var width: Float = 0
+    var reverb: Float = 0
+    var decay: Float = 0
 }
 
 enum EQShared {
@@ -299,14 +305,24 @@ enum EQShared {
         p.initialize(to: 1)
         return p
     }()
-    static func update(gains: [Float], enabled: Bool) {
+    // 声场参数表：[0] 立体声展宽 [1] 混响量 [2] 混响衰减，同样裸指针给音频线程读
+    static let paramsPtr: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 3)
+        p.initialize(repeating: 0, count: 3)
+        return p
+    }()
+    static func update(gains: [Float], enabled: Bool, width: Float = 0, reverb: Float = 0, decay: Float = 0) {
         for i in 0..<10 { gainsPtr[i] = i < gains.count ? gains[i] : 0 }
+        paramsPtr[0] = width
+        paramsPtr[1] = reverb
+        paramsPtr[2] = decay
         enabledPtr.pointee = enabled ? 1 : 0
         versionPtr.pointee &+= 1
     }
     static var isEnabled: Bool { enabledPtr.pointee != 0 }
     static var version: Int32 { versionPtr.pointee }
     static func gain(_ i: Int) -> Float { gainsPtr[i] }
+    static func param(_ i: Int) -> Float { paramsPtr[i] }
 }
 
 final class EQTapContext {
@@ -318,13 +334,76 @@ final class EQTapContext {
     var version: Int32 = -1
     var flat = true
     var scale: Float = 1
+    // 声场：立体声展宽 + Schroeder 模拟混响（4 路并联梳状 + 2 级全通，左右声道
+    // 延迟错开去相关）。全景环绕/HIFI现场/演唱会现场三档靠这组参数拉开差距。
+    var width: Float = 0
+    var reverbMix: Float = 0
+    var reverbDecay: Float = 0.8
+    // 延迟线用一整块扁平数组 + 偏移/长度，音频线程逐采样改元素不触发数组拷贝
+    private var combData: [Float] = []
+    private var combOff: [Int] = []
+    private var combLen: [Int] = []
+    private var combIdx: [Int] = []
+    private var combLP: [Float] = []
+    private var apData: [Float] = []
+    private var apOff: [Int] = []
+    private var apLen: [Int] = []
+    private var apIdx: [Int] = []
     func prepare(format: UnsafePointer<AudioStreamBasicDescription>) {
         let f = format.pointee
         sampleRate = f.mSampleRate > 0 ? f.mSampleRate : 44100
         channels = max(1, Int(f.mChannelsPerFrame))
         interleaved = (f.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) == 0
         state = [Float](repeating: 0, count: channels * EQShared.bandCount * 4)
+        // 混响延迟按采样率缩放（基准 44.1k 的经典 Schroeder 尺寸），左右各一套
+        let ratio = sampleRate / 44100.0
+        combData = []; combOff = []; combLen = []; combIdx = []; combLP = []
+        for ch in 0..<2 {
+            for base in [1557, 1617, 1491, 1422] {
+                let len = max(16, Int(Double(base + ch * 23) * ratio))
+                combOff.append(combData.count)
+                combLen.append(len)
+                combIdx.append(0)
+                combLP.append(0)
+                combData += [Float](repeating: 0, count: len)
+            }
+        }
+        apData = []; apOff = []; apLen = []; apIdx = []
+        for ch in 0..<2 {
+            for base in [225, 556] {
+                let len = max(8, Int(Double(base + ch * 17) * ratio))
+                apOff.append(apData.count)
+                apLen.append(len)
+                apIdx.append(0)
+                apData += [Float](repeating: 0, count: len)
+            }
+        }
         version = -1
+    }
+    // 单声道混响湿声：输入单声道和，输出该声道的湿信号
+    private func reverbWet(_ input: Float, channel: Int) -> Float {
+        var sum: Float = 0
+        for c in 0..<4 {
+            let i = channel * 4 + c
+            let pos = combOff[i] + combIdx[i]
+            let out = combData[pos]
+            // 反馈回路里串一阶低通，尾巴越拖越暗，像真实房间
+            combLP[i] = out * 0.3 + combLP[i] * 0.7
+            combData[pos] = input + combLP[i] * reverbDecay
+            combIdx[i] = combIdx[i] + 1 >= combLen[i] ? 0 : combIdx[i] + 1
+            sum += out
+        }
+        var y = sum * 0.25
+        for a in 0..<2 {
+            let i = channel * 2 + a
+            let pos = apOff[i] + apIdx[i]
+            let delayed = apData[pos]
+            let out = -y + delayed
+            apData[pos] = y + delayed * 0.5
+            apIdx[i] = apIdx[i] + 1 >= apLen[i] ? 0 : apIdx[i] + 1
+            y = out
+        }
+        return y
     }
     // 增益变了才重算系数（RBJ peaking，Q = 1）；增强档位略降整体音量防破音
     func refreshIfNeeded() {
@@ -355,7 +434,13 @@ final class EQTapContext {
             coeffs[band * 5 + 3] = Float(a1 / a0)
             coeffs[band * 5 + 4] = Float(a2 / a0)
         }
+        width = EQShared.param(0)
+        reverbMix = EQShared.param(1)
+        reverbDecay = EQShared.param(2) > 0 ? EQShared.param(2) : 0.8
+        if width != 0 || reverbMix != 0 { flat = false }
         scale = maxGain > 0 ? Float(pow(10.0, -Double(maxGain) / 20.0 * 0.5)) : 1
+        // 展宽/混响会抬高峰值，再略降一点防破音
+        if width > 0 || reverbMix > 0 { scale *= 1 - min(0.25, width * 0.12 + reverbMix * 0.35) }
     }
     func filter(_ input: Float, channel: Int) -> Float {
         var x = input * scale
@@ -372,6 +457,24 @@ final class EQTapContext {
         }
         return x
     }
+    // 一帧立体声：先各声道过 EQ，再做展宽（中/边）和混响湿声叠加；
+    // 单声道只过 EQ + 一点混响。width/reverb 都为 0 时就是纯均衡。
+    private func processFrame(_ lIn: Float, _ rIn: Float, stereo: Bool) -> (Float, Float) {
+        var l = filter(lIn, channel: 0)
+        var r = stereo ? filter(rIn, channel: 1) : l
+        if stereo, width != 0 {
+            let mid = (l + r) * 0.5
+            let side = (l - r) * 0.5 * (1 + width)
+            l = mid + side
+            r = mid - side
+        }
+        if reverbMix != 0, !combData.isEmpty {
+            let mono = (l + r) * 0.5
+            l += reverbWet(mono, channel: 0) * reverbMix
+            if stereo { r += reverbWet(mono, channel: 1) * reverbMix }
+        }
+        return (l, r)
+    }
     func process(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
         guard frames > 0, EQShared.isEnabled else { return }
         refreshIfNeeded()
@@ -381,18 +484,39 @@ final class EQTapContext {
             let chs = max(1, Int(abl[0].mNumberChannels))
             guard let data = abl[0].mData else { return }
             let ptr = data.assumingMemoryBound(to: Float.self)
+            let stereo = chs >= 2 && channels >= 2
             for frame in 0..<frames {
-                for ch in 0..<min(chs, channels) {
-                    let idx = frame * chs + ch
-                    ptr[idx] = filter(ptr[idx], channel: ch)
+                let base = frame * chs
+                let out = processFrame(ptr[base], stereo ? ptr[base + 1] : ptr[base], stereo: stereo)
+                ptr[base] = out.0
+                if stereo { ptr[base + 1] = out.1 }
+                // 2 声道以上的多余声道只过 EQ，不参与声场
+                if chs > 2 {
+                    for ch in 2..<min(chs, channels) {
+                        ptr[base + ch] = filter(ptr[base + ch], channel: ch)
+                    }
                 }
             }
         } else {
-            for ch in 0..<min(abl.count, channels) {
-                guard let data = abl[ch].mData else { continue }
-                let ptr = data.assumingMemoryBound(to: Float.self)
-                for frame in 0..<frames {
-                    ptr[frame] = filter(ptr[frame], channel: ch)
+            let stereo = abl.count >= 2 && channels >= 2
+            guard abl.count >= 1, let data0 = abl[0].mData else { return }
+            let ptr0 = data0.assumingMemoryBound(to: Float.self)
+            var ptr1: UnsafeMutablePointer<Float>? = nil
+            if stereo, let data1 = abl[1].mData {
+                ptr1 = data1.assumingMemoryBound(to: Float.self)
+            }
+            for frame in 0..<frames {
+                let out = processFrame(ptr0[frame], ptr1?[frame] ?? ptr0[frame], stereo: ptr1 != nil)
+                ptr0[frame] = out.0
+                if let ptr1 = ptr1 { ptr1[frame] = out.1 }
+            }
+            if abl.count > 2 {
+                for ch in 2..<min(abl.count, channels) {
+                    guard let data = abl[ch].mData else { continue }
+                    let ptr = data.assumingMemoryBound(to: Float.self)
+                    for frame in 0..<frames {
+                        ptr[frame] = filter(ptr[frame], channel: ch)
+                    }
                 }
             }
         }
@@ -470,6 +594,13 @@ final class EQTapContext {
     // 模式和文件名存本地，重启保留；设置里可恢复默认）
     @Published var bgMode: String = UserDefaults.standard.string(forKey: "bgMode") ?? "default"
     @Published var bgFileName: String = UserDefaults.standard.string(forKey: "bgFileName") ?? ""
+    // 自定义背景调节：模糊 0-30、亮度 -0.5..0.5（负 = 变暗）、缩放 1-2.5、
+    // 位置偏移（pt）。设置里滑杆实时预览，存本地重启保留。
+    @Published var bgBlur: Double = UserDefaults.standard.double(forKey: "bgBlur")
+    @Published var bgBrightness: Double = UserDefaults.standard.double(forKey: "bgBrightness")
+    @Published var bgScale: Double = UserDefaults.standard.object(forKey: "bgScale") as? Double ?? 1
+    @Published var bgOffsetX: Double = UserDefaults.standard.double(forKey: "bgOffsetX")
+    @Published var bgOffsetY: Double = UserDefaults.standard.double(forKey: "bgOffsetY")
     static let eqPresets: [EQPreset] = [
         EQPreset(id: "original", label: "原声", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         EQPreset(id: "pop", label: "流行", gains: [-1, 2, 4, 4, 1, -1, -1, 0, 2, 3]),
@@ -479,6 +610,13 @@ final class EQTapContext {
         EQPreset(id: "bass", label: "低音增强", gains: [7, 6, 5, 3, 1, 0, 0, 0, 0, 0]),
         EQPreset(id: "vocal", label: "人声", gains: [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1]),
         EQPreset(id: "electronic", label: "电子", gains: [6, 5, 2, 0, -1, 1, 0, 2, 4, 5]),
+        // 声场三档：均衡曲线 + 立体声展宽 + 模拟混响（不是真环绕声道）
+        EQPreset(id: "surround", label: "全景环绕", gains: [4, 3, 1, 0, -1, -2, -1, 1, 3, 4],
+                 width: 0.9, reverb: 0.18, decay: 0.80),
+        EQPreset(id: "hifi", label: "HIFI现场", gains: [3, 2, 1, 0, 0, 1, 2, 3, 4, 3],
+                 width: 0.35, reverb: 0.10, decay: 0.72),
+        EQPreset(id: "concert", label: "演唱会现场", gains: [6, 5, 3, 1, 0, 0, 1, 2, 3, 2],
+                 width: 0.6, reverb: 0.38, decay: 0.88),
     ]
     // 累计听歌时长（秒）：本地统计真出声的播放时间，账户页置顶显示
     @Published var totalListenSec: Double = UserDefaults.standard.double(forKey: "totalListenSec")
@@ -593,7 +731,8 @@ final class EQTapContext {
     }
     private func applyEQ() {
         let preset = Self.eqPresets.first(where: { $0.id == eqPreset }) ?? Self.eqPresets[0]
-        EQShared.update(gains: preset.gains, enabled: eqEnabled)
+        EQShared.update(gains: preset.gains, enabled: eqEnabled,
+                        width: preset.width, reverb: preset.reverb, decay: preset.decay)
     }
     // 给播放项挂均衡器 tap（音轨加载完再挂；挂不上就原样播，不影响播放）
     private func attachEQ(to item: AVPlayerItem) {
@@ -646,6 +785,9 @@ final class EQTapContext {
             }
             let old = bgFileName
             bgMode = mode; bgFileName = name
+            // 换新背景：缩放/位置是按上一张调的，重置避免新图被裁偏；
+            // 模糊/亮度保留（是整体氛围偏好）
+            setBgScale(1); setBgOffsetX(0); setBgOffsetY(0)
             UserDefaults.standard.set(bgMode, forKey: "bgMode")
             UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
             if !old.isEmpty, old != name {
@@ -677,6 +819,30 @@ final class EQTapContext {
     func setCustomBackgroundVideo(fileURL: URL) -> Bool {
         let ext = fileURL.pathExtension.isEmpty ? "mov" : fileURL.pathExtension.lowercased()
         return installBackground(data: nil, fileURL: fileURL, ext: ext, mode: "video")
+    }
+    // 背景调节 setters：夹范围 + 存本地，滑杆拖动实时生效（主页和设置预览同源）
+    func setBgBlur(_ v: Double) {
+        bgBlur = min(30, max(0, v))
+        UserDefaults.standard.set(bgBlur, forKey: "bgBlur")
+    }
+    func setBgBrightness(_ v: Double) {
+        bgBrightness = min(0.5, max(-0.5, v))
+        UserDefaults.standard.set(bgBrightness, forKey: "bgBrightness")
+    }
+    func setBgScale(_ v: Double) {
+        bgScale = min(2.5, max(1, v))
+        UserDefaults.standard.set(bgScale, forKey: "bgScale")
+    }
+    func setBgOffsetX(_ v: Double) {
+        bgOffsetX = min(200, max(-200, v))
+        UserDefaults.standard.set(bgOffsetX, forKey: "bgOffsetX")
+    }
+    func setBgOffsetY(_ v: Double) {
+        bgOffsetY = min(300, max(-300, v))
+        UserDefaults.standard.set(bgOffsetY, forKey: "bgOffsetY")
+    }
+    func resetBgAdjust() {
+        setBgBlur(0); setBgBrightness(0); setBgScale(1); setBgOffsetX(0); setBgOffsetY(0)
     }
     func clearCustomBackground() {
         if !bgFileName.isEmpty {
@@ -1787,15 +1953,32 @@ struct CustomBackgroundView: View {
     @ObservedObject var p: Player
     @State private var image: UIImage?
     var body: some View {
-        ZStack {
-            Color.black
-            if p.bgMode == "video", let url = p.bgURL {
-                VideoBGView(url: url)
-            } else if let image = image {
-                Image(uiImage: image).resizable().scaledToFill()
+        // 必须用 GeometryReader 把背景钉死在屏幕尺寸：图片 scaledToFill 不给
+        // frame 时会按原图比例把 ZStack 撑超屏幕，主页控件全被推到屏外
+        // （右上角按钮/歌词/循环随机/爱心待放不见、进度条贴边溢出就是这么来的）。
+        // 背景只铺底，尺寸不参与主页布局。
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                // 调节：缩放/位置/模糊/亮度（设置里滑杆改，这里实时跟）。
+                // 模糊会让边缘透出黑底，按模糊量自动多放大一点补偿。
+                Group {
+                    if p.bgMode == "video", let url = p.bgURL {
+                        VideoBGView(url: url)
+                    } else if let image = image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(p.bgScale * (1 + p.bgBlur / 160))
+                .offset(x: p.bgOffsetX, y: p.bgOffsetY)
+                .blur(radius: p.bgBlur)
+                .brightness(p.bgBrightness)
+                LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.18), .black.opacity(0.42)],
+                               startPoint: .top, endPoint: .bottom)
             }
-            LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.18), .black.opacity(0.42)],
-                           startPoint: .top, endPoint: .bottom)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
         .task(id: p.bgFileName) {
@@ -3333,7 +3516,7 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(!p.eqEnabled)
-                    Text("均衡器预设（原声/流行/摇滚/爵士/古典/低音增强/人声/电子），切换立即生效，正在播的歌不用重播。原声为平直不调整；增强档位会自动略降整体音量防破音。关掉音效就是原声。")
+                    Text("均衡器预设（原声/流行/摇滚/爵士/古典/低音增强/人声/电子），切换立即生效，正在播的歌不用重播。原声为平直不调整；增强档位会自动略降整体音量防破音。关掉音效就是原声。全景环绕/HIFI现场/演唱会现场是在均衡基础上加立体声展宽和模拟混响的声场效果，不是真环绕声道，戴耳机听更明显。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("桌面歌词", isOn: Binding(get: { p.desktopLyrics }, set: { p.setDesktopLyrics($0) }))
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
@@ -3348,9 +3531,60 @@ struct SettingsView: View {
                         Text(p.bgMode == "image" ? "自定义图片" : (p.bgMode == "video" ? "自定义视频" : "默认（封面取色）"))
                             .foregroundStyle(.secondary)
                     }
-                    if p.bgMode == "image", let bgThumb = bgThumb {
-                        Image(uiImage: bgThumb).resizable().scaledToFill()
-                            .frame(height: 120).clipShape(RoundedRectangle(cornerRadius: 12))
+                    // 实时预览：图片/视频都显示，调节滑杆拖动时这里同步变
+                    // （位置偏移在小预览里按比例缩小显示，实际效果以主页为准）
+                    if p.bgMode != "default" {
+                        // 预览同样钉死尺寸裁剪，别让图片把 Form 行撑宽
+                        GeometryReader { geo in
+                            ZStack {
+                                Color.black
+                                Group {
+                                    if p.bgMode == "video", let url = p.bgURL {
+                                        VideoBGView(url: url)
+                                    } else if let bgThumb = bgThumb {
+                                        Image(uiImage: bgThumb).resizable().scaledToFill()
+                                    }
+                                }
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .scaleEffect(p.bgScale * (1 + p.bgBlur / 160))
+                                .offset(x: p.bgOffsetX * 0.35, y: p.bgOffsetY * 0.35)
+                                .blur(radius: p.bgBlur * 0.6)
+                                .brightness(p.bgBrightness)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                        }
+                        .frame(height: 160).clipShape(RoundedRectangle(cornerRadius: 12))
+                        HStack {
+                            Text("模糊").frame(width: 64, alignment: .leading)
+                            Slider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }), in: 0...30)
+                            Text("\(Int(p.bgBlur))").frame(width: 36).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("亮度").frame(width: 64, alignment: .leading)
+                            Slider(value: Binding(get: { p.bgBrightness }, set: { p.setBgBrightness($0) }), in: -0.5...0.5)
+                            Text(p.bgBrightness >= 0 ? "+\(Int(p.bgBrightness * 100))" : "\(Int(p.bgBrightness * 100))")
+                                .frame(width: 36).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("缩放").frame(width: 64, alignment: .leading)
+                            Slider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }), in: 1...2.5)
+                            Text(String(format: "%.2fx", p.bgScale)).frame(width: 44).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("左右位置").frame(width: 64, alignment: .leading)
+                            Slider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }), in: -200...200)
+                            Text("\(Int(p.bgOffsetX))").frame(width: 36).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("上下位置").frame(width: 64, alignment: .leading)
+                            Slider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }), in: -300...300)
+                            Text("\(Int(p.bgOffsetY))").frame(width: 36).foregroundStyle(.secondary)
+                        }
+                        Button("重置调节") {
+                            Haptics.tap()
+                            p.resetBgAdjust()
+                        }
                     }
                     PhotosPicker(selection: $photoItem, matching: .images) {
                         Label(bgBusy ? "处理中…" : "从相册选择图片", systemImage: "photo")
@@ -3364,7 +3598,7 @@ struct SettingsView: View {
                         bgMsg = "已恢复默认背景"
                     }.disabled(p.bgMode == "default" || bgBusy)
                     if !bgMsg.isEmpty{ Text(bgMsg).font(.caption).foregroundStyle(.secondary) }
-                    Text("选图片或视频铺满主页背景，视频静音循环播放。选择会保存，重启保留；恢复默认后回到随封面变色的背景。")
+                    Text("选图片或视频铺满主页背景，视频静音循环播放。模糊/亮度/缩放/位置滑杆实时预览，调节会保存，重启保留；换新背景时缩放和位置自动重置，模糊和亮度保留。恢复默认后回到随封面变色的背景。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
