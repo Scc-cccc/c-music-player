@@ -52,10 +52,13 @@ func hex(_ s:String)->Color{
 
 
 // 歌曲缓存：播放过的歌曲下载到本地（Caches/songcache），下次播同一首直接走本地文件，
-// 不再走音源解析/流式。设置里可开关、看占用、一键清理。关掉后不读不写，已缓存文件保留。
+// 不再走音源解析/流式。设置里可开关、看占用、调上限、一键清理。关掉后不读不写，已缓存文件保留。
+// 上限默认不限（0），可选 200MB/500MB/1GB/2GB；超限自动删最久没播的（播放命中会刷新文件时间）
 @MainActor final class SongCache: ObservableObject {
     static let shared = SongCache()
+    static let limitOptions: [Int] = [200, 500, 1024, 2048, 0]
     @Published var enabled: Bool = UserDefaults.standard.object(forKey: "cacheEnabled") as? Bool ?? true
+    @Published var limitMB: Int = UserDefaults.standard.integer(forKey: "cacheLimitMB")
     @Published var totalBytes: Int64 = 0
     @Published var songCount: Int = 0
     private var downloading: Set<String> = []
@@ -65,10 +68,41 @@ func hex(_ s:String)->Color{
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
-    init() { refreshStats() }
+    init() { refreshStats(); enforceLimit() }
     func setEnabled(_ on: Bool) {
         enabled = on
         UserDefaults.standard.set(on, forKey: "cacheEnabled")
+    }
+    func setLimitMB(_ mb: Int) {
+        limitMB = mb
+        UserDefaults.standard.set(mb, forKey: "cacheLimitMB")
+        enforceLimit()
+    }
+    static func limitLabel(_ mb: Int) -> String {
+        if mb == 0 { return "不限" }
+        if mb >= 1024 { return "\(mb / 1024) GB" }
+        return "\(mb) MB"
+    }
+    // 超过上限就从最久没播的开始删，直到回到上限内；刚下好的那首不删（单首比上限还大则不缓存）
+    func enforceLimit(protecting protectedKey: String? = nil) {
+        guard limitMB > 0 else { refreshStats(); return }
+        let limitBytes = Int64(limitMB) * 1024 * 1024
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+        var items: [(url: URL, size: Int64, date: Date)] = files.map { f in
+            let v = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            return (f, Int64(v?.fileSize ?? 0), v?.contentModificationDate ?? .distantPast)
+        }
+        var total = items.reduce(Int64(0)) { $0 + $1.size }
+        if total > limitBytes {
+            items.sort { $0.date < $1.date }
+            for item in items {
+                if total <= limitBytes { break }
+                if let pk = protectedKey, item.url.deletingPathExtension().lastPathComponent == pk { continue }
+                try? FileManager.default.removeItem(at: item.url)
+                total -= item.size
+            }
+        }
+        refreshStats()
     }
     // 歌曲 id 已带平台前缀（wy/tx/kg/qs），做缓存键；非法字符换 _
     private func key(_ song: Song) -> String {
@@ -79,10 +113,15 @@ func hex(_ s:String)->Color{
         let k = key(song)
         guard !k.isEmpty, k != "empty" else { return nil }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        return files.first {
+        let hit = files.first {
             $0.deletingPathExtension().lastPathComponent == k &&
                 ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 10240
         }
+        // 命中播放就刷新文件时间，超限清理时按最久没播的先删
+        if let hit = hit {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: hit.path)
+        }
+        return hit
     }
     // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过，失败静默（下次播再试）
     func cache(song: Song, from urlString: String) {
@@ -99,7 +138,14 @@ func hex(_ s:String)->Color{
             let dest = dir.appendingPathComponent("\(k).\(Self.audioExt(url: url, mime: resp.mimeType))")
             try? FileManager.default.removeItem(at: dest)
             do { try FileManager.default.moveItem(at: tmp, to: dest) } catch { return }
-            refreshStats()
+            // 单首就比上限还大：放不下，不缓存；否则超限删最久没播的，刚下好的这首保留
+            if limitMB > 0,
+               Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > Int64(limitMB) * 1024 * 1024 {
+                try? FileManager.default.removeItem(at: dest)
+                refreshStats()
+                return
+            }
+            enforceLimit(protecting: k)
         }
     }
     private static func audioExt(url: URL, mime: String?) -> String {
@@ -143,6 +189,7 @@ func hex(_ s:String)->Color{
     @Published var coverThumb: Data? = nil
     private var thumbCache: [String: Data] = [:]
     private var lastSentLyric = "\u{1}"
+    private var lyricCache: [String: [LyricLine]] = [:]
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
@@ -164,9 +211,13 @@ func hex(_ s:String)->Color{
     private var playerDidPlay = false
     private var sessionRetryTask: Task<Void, Never>?
     private var lyricTask: Task<Void, Never>?
-    // 刚进 App 还没选歌：点播放随机播一首；选过歌（或随机播过）后关闭，之后没歌只提示
+    // 刚进 App 还没选歌：点播放先播最近播放的歌单，没有最近记录才随机抽；
+    // 选过歌后关闭，之后没歌只提示（仅限刚进 App 未选歌时）
     private var launchRandomAvailable = true
     private var randomLoading = false
+    // 当前待放队列来自哪张歌单（单曲播放时清空，不覆盖最近歌单记录）
+    private var currentPlaylistInfo: PlaylistInfo?
+    private var currentPlaylistName = ""
     private var pendingActivityState: CMusicActivityAttributes.ContentState?
     private var activityUpdateTask: Task<Void, Never>?
     init() {
@@ -278,8 +329,43 @@ func hex(_ s:String)->Color{
     }
     func toggle() {
         if playing { pause(); return }
-        if song == nil, launchRandomAvailable { randomPlayOnLaunch(); return }
+        if song == nil, launchRandomAvailable { launchPlay(); return }
         play()
+    }
+    // 刚进 App 未选歌点播放：优先播最近播放的歌单（从最近播到的那首接着播，
+    // 整张歌单进待放）；没有最近记录才随机抽歌单/歌曲
+    private func launchPlay() {
+        guard !randomLoading else { return }
+        if let recent = loadRecentPlaylist(), !recent.tracks.isEmpty {
+            let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
+            let pick = recent.tracks.first(where: { $0.id == songId }) ?? recent.tracks[0]
+            playSong(pick, all: recent.tracks, playlist: recent.playlist, playlistName: recent.name)
+            return
+        }
+        randomPlayOnLaunch()
+    }
+    private func loadRecentPlaylist() -> RecentPlaylist? {
+        guard let d = UserDefaults.standard.data(forKey: "recentPlaylist"),
+              let v = try? JSONDecoder().decode(RecentPlaylist.self, from: d),
+              !v.tracks.isEmpty else { return nil }
+        return v
+    }
+    // 明确从一张歌单点播时记下整张快照（解析链接会过期，快照里去掉，下次重新解析/走缓存）
+    private func saveRecentPlaylist() {
+        guard !queue.isEmpty, currentPlaylistInfo != nil || !currentPlaylistName.isEmpty else { return }
+        let slim = queue.map { t -> Song in var c = t; c.url = nil; c.lyrics = []; return c }
+        let recent = RecentPlaylist(playlist: currentPlaylistInfo,
+                                    name: currentPlaylistInfo?.name ?? currentPlaylistName,
+                                    tracks: slim)
+        if let d = try? JSONEncoder().encode(recent) {
+            UserDefaults.standard.set(d, forKey: "recentPlaylist")
+        }
+        if let cur = song { UserDefaults.standard.set(cur.id, forKey: "recentSongId") }
+    }
+    // 歌单内切歌只更新最近播到的那首，不重写整张快照
+    private func recordRecentSong() {
+        guard currentPlaylistInfo != nil || !currentPlaylistName.isEmpty, let cur = song else { return }
+        UserDefaults.standard.set(cur.id, forKey: "recentSongId")
     }
     // 刚进 App 未选歌点播放：从本地收藏 + 已登录平台歌单里随机抽一首播，
     // 整张歌单进待放（切歌/循环/随机照常）。没有可用歌曲如实提示，不造假
@@ -332,7 +418,8 @@ func hex(_ s:String)->Color{
                 guard song == nil, launchRandomAvailable else { return }
                 if let pick = tracks.randomElement() {
                     msg = ""
-                    playSong(pick, all: tracks)
+                    playSong(pick, all: tracks, playlist: cand.playlist,
+                             playlistName: cand.playlist == nil ? cand.name : nil)
                     return
                 }
             }
@@ -342,18 +429,29 @@ func hex(_ s:String)->Color{
     }
     func skipNext() { playing = true; next() }
     func skipPrev() { playing = true; prev() }
+    // 播放器真实时间（progress 是 0.1 秒定时器刷的，拿它算歌词会慢一拍）
+    var playhead: Double {
+        if let t = av?.currentTime().seconds, t.isFinite { return t }
+        return progress * duration
+    }
     var currentLyric: String {
-        let now = progress * duration
+        let now = playhead
         return lyricLines.last(where: { $0.time <= now })?.text ?? ""
     }
-    func playSong(_ s: Song, all: [Song]? = nil) {
+    func playSong(_ s: Song, all: [Song]? = nil, playlist: PlaylistInfo? = nil, playlistName: String? = nil) {
         launchRandomAvailable = false
         if let all = all, !all.isEmpty {
             queue = all
             index = all.firstIndex(where: { $0.id == s.id }) ?? 0
+            currentPlaylistInfo = playlist
+            currentPlaylistName = playlist?.name ?? playlistName ?? ""
+            saveRecentPlaylist()
         } else if let i = queue.firstIndex(where: { $0.id == s.id }) {
             index = i
+            recordRecentSong()
         } else {
+            // 单曲播放（搜索等）：不算歌单，清掉上下文，不覆盖最近歌单记录
+            currentPlaylistInfo = nil; currentPlaylistName = ""
             queue.append(s); index = queue.count - 1
         }
         progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
@@ -506,7 +604,8 @@ func hex(_ s:String)->Color{
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
         progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil; playerDidPlay = false
-        refreshCoverColors(); refreshLyrics(); refreshLyrics()
+        recordRecentSong()
+        refreshCoverColors(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
     }
     private func startTimer() {
@@ -527,10 +626,17 @@ func hex(_ s:String)->Color{
     }
     func refreshLyrics() {
         guard let cur = song else { lyricLines = []; lyricMsg = ""; return }
+        if let cached = lyricCache[cur.id] {
+            lyricLines = cached
+            lyricMsg = cached.isEmpty ? "暂无歌词" : ""
+            syncLiveActivity()
+            return
+        }
         lyricLines = []; lyricMsg = "歌词加载中…"
         let targetId = cur.id
         Task {
             let lines = await LyricsAPI.fetch(cur)
+            self.lyricCache[targetId] = lines
             guard self.song?.id == targetId else { return }
             self.lyricLines = lines
             self.lyricMsg = lines.isEmpty ? "暂无歌词" : ""
@@ -613,20 +719,25 @@ func hex(_ s:String)->Color{
         }
         return picked.map { String(format: "%02X%02X%02X", $0.0, $0.1, $0.2) }
     }
-    func syncLiveActivity() {
+    // lyricOverride：歌词句首前一小会儿预发下一句，抵消系统更新灵动岛的延迟，
+    // 让岛上换句尽量和唱到那句同时（App 内歌词不受影响，仍按真实时间）
+    func syncLiveActivity(lyricOverride: String? = nil, scheduleAfter: Double = 0) {
         guard let cur = song else { endLiveActivity(); return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let now = playhead
+        let liveProgress = duration > 0 ? min(1, max(0, now / duration)) : progress
         var end: Date? = nil
         if playing, duration > 0 {
-            let remain = max(0, duration * (1 - progress))
+            let remain = max(0, duration - now)
             if remain > 0 { end = Date().addingTimeInterval(remain) }
         }
-        lastSentLyric = currentLyric
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: progress, endDate: end, lyric: currentLyric, coverData: coverThumb)
-        scheduleLyricSync()
+        let lyric = lyricOverride ?? currentLyric
+        lastSentLyric = lyric
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb)
+        scheduleLyricSync(after: scheduleAfter)
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
         guard let act = liveActivity else {
-            liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: nil, relevanceScore: 100), pushType: nil)
             return
         }
         // 切歌/暂停/歌词变化都同步走到这里立即推送；更新串行合并，
@@ -636,22 +747,32 @@ func hex(_ s:String)->Color{
         activityUpdateTask = Task { [weak self] in
             while let self = self, let latest = self.pendingActivityState {
                 self.pendingActivityState = nil
-                await act.update(ActivityContent(state: latest, staleDate: nil))
+                await act.update(ActivityContent(state: latest, staleDate: nil, relevanceScore: 100))
             }
             self?.activityUpdateTask = nil
         }
     }
-    // 歌词到下一句的时间点精确推送，不等 0.1 秒定时器轮询
-    private func scheduleLyricSync() {
+    // 歌词逐句实时同步：不等 0.1 秒定时器轮询，按下一句句首精确调度，
+    // 提前 0.12 秒把下一句预发给灵动岛，抵消系统更新延迟（系统限流范围内做到最快）。
+    // after 是已预发的那句时间，调度时跳过它，避免重复发同一句
+    private func scheduleLyricSync(after: Double = 0) {
         lyricTask?.cancel(); lyricTask = nil
         guard playing, duration > 0, !lyricLines.isEmpty else { return }
-        let now = av?.currentTime().seconds ?? (progress * duration)
-        guard now.isFinite, let next = lyricLines.first(where: { $0.time > now + 0.03 }) else { return }
-        let delay = max(0.03, next.time - now)
+        let now = playhead
+        guard now.isFinite,
+              let next = lyricLines.first(where: { $0.time > max(now, after) + 0.03 }) else { return }
+        let lead = 0.12
+        let delay = max(0.01, next.time - lead - now)
+        let targetId = song?.id
         lyricTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self = self, self.playing else { return }
-            self.syncLiveActivity()
+            guard !Task.isCancelled, let self = self, self.playing, self.song?.id == targetId else { return }
+            // 缓冲卡住没真出声时不预发（会抢跑），按真实时间重排
+            if let av = self.av, av.rate == 0 {
+                self.syncLiveActivity()
+                return
+            }
+            self.syncLiveActivity(lyricOverride: next.text, scheduleAfter: next.time)
         }
     }
     func endLiveActivity() {
@@ -1159,7 +1280,7 @@ struct FavoritesView: View {
     var body: some View {
         NavigationStack{
             List(p.favSongs){ s in
-                SongRow(song:s,p:p){ p.playSong(s) }
+                SongRow(song:s,p:p){ p.playSong(s, all: p.favSongs, playlistName: "我的收藏") }
             }.navigationTitle("我的收藏")
             .overlay{ if p.favorites.isEmpty{ Text("还没有收藏，点爱心收藏歌曲").foregroundStyle(.secondary) } }
         }
@@ -1955,9 +2076,14 @@ struct SettingsView: View {
                 }
                 Section("歌曲缓存"){
                     Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
+                    Picker("缓存上限", selection: Binding(get: { cache.limitMB }, set: { cache.setLimitMB($0) })) {
+                        ForEach(SongCache.limitOptions, id: \.self) { mb in
+                            Text(SongCache.limitLabel(mb)).tag(mb)
+                        }
+                    }
                     HStack{ Text("已缓存"); Spacer(); Text("\(cache.songCount) 首 · \(cache.sizeText)").foregroundStyle(.secondary) }
                     Button("清理缓存",role:.destructive){ Haptics.tap(); cache.clear() }.disabled(cache.songCount == 0)
-                    Text("下次播同一首直接走本地缓存，不用重新解析。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
+                    Text("下次播同一首直接走本地缓存，不用重新解析。超过上限自动删最久没播的。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于"){ Text("C Music v1 原型") }
@@ -2154,8 +2280,15 @@ final class SourceEngine {
 
 // MARK: - 四家平台歌单（用登录后存本地的 cookie 拉取，失败如实报错，不造假数据）
 struct APIError: Error { var msg: String }
-struct PlaylistInfo: Identifiable, Hashable {
+struct PlaylistInfo: Identifiable, Hashable, Codable {
     var id: String; var rawId: String; var name: String; var cover: String; var count: Int; var platform: String
+}
+// 最近播放的歌单（重启保留）：歌单信息 + 歌曲快照（不存会过期的解析链接），
+// 最近播到的那首单独存 recentSongId，切歌只更新它，不反复写整张快照
+struct RecentPlaylist: Codable {
+    var playlist: PlaylistInfo?
+    var name: String
+    var tracks: [Song]
 }
 
 enum PlatformAPI {
@@ -2563,7 +2696,7 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                                 Haptics.tap()
                                 Task {
                                     if let tracks = try? await PlatformAPI.tracks(pl), let first = tracks.first {
-                                        p.playSong(first, all: tracks)
+                                        p.playSong(first, all: tracks, playlist: pl)
                                     }
                                 }
                             } label: {
@@ -2603,7 +2736,7 @@ struct PlaylistDetailView: View {
         List {
             if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
             ForEach(tracks) { s in
-                SongRow(song: s, p: p) { p.playSong(s, all: tracks) }
+                SongRow(song: s, p: p) { p.playSong(s, all: tracks, playlist: playlist) }
             }
         }.navigationTitle(playlist.name)
         .task {
