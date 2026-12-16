@@ -2128,8 +2128,7 @@ struct SourceEditView: View {
 struct SettingsView: View {
     var appVersion: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return v == b ? "v\(v)" : "v\(v) (\(b))"
+        return "v\(v)"
     }
     @ObservedObject var p:Player
     @ObservedObject var cache = SongCache.shared
