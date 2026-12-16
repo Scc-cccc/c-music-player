@@ -171,5 +171,165 @@ struct CMusicLiveActivity: Widget {
 struct CMusicWidgetBundle: WidgetBundle {
     var body: some Widget {
         CMusicLiveActivity()
+        CMusicLyricsWidget()
+    }
+}
+
+// MARK: - 桌面歌词小组件（主屏幕/锁屏）
+// 数据来自 App Group 共享区的快照（当前歌 + 整首歌词时间轴）。
+// 系统限制小组件刷新次数：把接下来每一句歌词按句首时间预排成 timeline
+// entries，系统到点自动换句，不靠频繁 reload，做到逐句实时。
+// 切歌/暂停/拖进度时 App 主动 reload 重排。
+struct LyricsSnapshot {
+    var title = ""
+    var artist = ""
+    var playing = false
+    var baseDate: Double = 0
+    var basePlayhead: Double = 0
+    var duration: Double = 0
+    var colors: [String] = []
+    var lines: [(time: Double, text: String)] = []
+    static func load() -> LyricsSnapshot? {
+        guard let data = UserDefaults(suiteName: "group.com.az.cmusic.player")?.data(forKey: "widgetSnapshot"),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        var snap = LyricsSnapshot()
+        snap.title = obj["title"] as? String ?? ""
+        snap.artist = obj["artist"] as? String ?? ""
+        snap.playing = obj["playing"] as? Bool ?? false
+        snap.baseDate = (obj["baseDate"] as? NSNumber)?.doubleValue ?? 0
+        snap.basePlayhead = (obj["basePlayhead"] as? NSNumber)?.doubleValue ?? 0
+        snap.duration = (obj["duration"] as? NSNumber)?.doubleValue ?? 0
+        snap.colors = obj["colors"] as? [String] ?? []
+        if let raw = obj["lines"] as? [[String: Any]] {
+            snap.lines = raw.compactMap { d in
+                guard let t = (d["t"] as? NSNumber)?.doubleValue else { return nil }
+                return (time: t, text: d["x"] as? String ?? "")
+            }.sorted { $0.time < $1.time }
+        }
+        return snap.title.isEmpty ? nil : snap
+    }
+    func playhead(at date: Date) -> Double {
+        playing ? basePlayhead + max(0, date.timeIntervalSince1970 - baseDate) : basePlayhead
+    }
+    func lineIndex(at date: Date) -> Int {
+        let now = playhead(at: date)
+        var idx = -1
+        for (i, line) in lines.enumerated() where line.time <= now { idx = i }
+        return idx
+    }
+}
+
+struct LyricsEntry: TimelineEntry {
+    var date: Date
+    var snap: LyricsSnapshot?
+    var lineIndex: Int
+}
+
+struct LyricsProvider: TimelineProvider {
+    func placeholder(in context: Context) -> LyricsEntry {
+        LyricsEntry(date: Date(), snap: nil, lineIndex: -1)
+    }
+    func getSnapshot(in context: Context, completion: @escaping (LyricsEntry) -> Void) {
+        let snap = LyricsSnapshot.load()
+        completion(LyricsEntry(date: Date(), snap: snap, lineIndex: snap?.lineIndex(at: Date()) ?? -1))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<LyricsEntry>) -> Void) {
+        let now = Date()
+        guard let snap = LyricsSnapshot.load() else {
+            let next = now.addingTimeInterval(900)
+            completion(Timeline(entries: [LyricsEntry(date: now, snap: nil, lineIndex: -1)], policy: .after(next)))
+            return
+        }
+        var entries = [LyricsEntry(date: now, snap: snap, lineIndex: snap.lineIndex(at: now))]
+        if snap.playing {
+            // 接下来每一句预排一个 entry（最多 40 句），到点系统自动换句
+            let head = snap.playhead(at: now)
+            for (i, line) in snap.lines.enumerated() where line.time > head + 0.05 {
+                entries.append(LyricsEntry(date: now.addingTimeInterval(line.time - head), snap: snap, lineIndex: i))
+                if entries.count >= 41 { break }
+            }
+        }
+        let reloadAt = (entries.last?.date ?? now).addingTimeInterval(5)
+        completion(Timeline(entries: entries, policy: .after(reloadAt)))
+    }
+}
+
+struct LyricsWidgetView: View {
+    var entry: LyricsEntry
+    @Environment(\.widgetFamily) var family
+    var current: String {
+        guard let snap = entry.snap else { return "还没有播放" }
+        if entry.lineIndex >= 0, entry.lineIndex < snap.lines.count {
+            let text = snap.lines[entry.lineIndex].text
+            return text.isEmpty ? snap.title : text
+        }
+        return snap.lines.first?.text ?? snap.title
+    }
+    var nextLine: String {
+        guard let snap = entry.snap else { return "" }
+        let i = entry.lineIndex + 1
+        return i >= 0 && i < snap.lines.count ? snap.lines[i].text : ""
+    }
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Text(current)
+            case .accessoryCircular:
+                VStack(spacing: 1) {
+                    Image(systemName: entry.snap?.playing == true ? "waveform" : "music.note")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(entry.snap?.title ?? "C Music").font(.system(size: 9)).lineLimit(1)
+                }
+            case .accessoryRectangular:
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.snap?.title ?? "C Music").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Text(current).font(.system(size: 15, weight: .semibold)).lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            case .systemMedium:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: entry.snap?.playing == true ? "waveform" : "pause.fill")
+                            .font(.caption).foregroundStyle(.white.opacity(0.85))
+                        Text(entry.snap.map { "\($0.title) · \($0.artist)" } ?? "C Music")
+                            .font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    }
+                    Text(current).font(.system(size: 22, weight: .bold)).foregroundStyle(.white).lineLimit(2)
+                    if !nextLine.isEmpty {
+                        Text(nextLine).font(.system(size: 15)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            default:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(entry.snap?.title ?? "C Music").font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    Text(current).font(.system(size: 19, weight: .bold)).foregroundStyle(.white).lineLimit(3)
+                    Spacer(minLength: 0)
+                    Image(systemName: entry.snap?.playing == true ? "waveform" : "pause.fill")
+                        .font(.caption).foregroundStyle(.white.opacity(0.85))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+        }
+        .containerBackground(for: .widget) {
+            if family == .accessoryInline || family == .accessoryCircular || family == .accessoryRectangular {
+                Color.clear
+            } else {
+                LinearGradient(colors: (entry.snap?.colors.isEmpty == false ? entry.snap!.colors : ["312E81", "7C3AED"]).map(widgetHex),
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+    }
+}
+
+struct CMusicLyricsWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "CMusicLyricsWidget", provider: LyricsProvider()) { entry in
+            LyricsWidgetView(entry: entry)
+        }
+        .configurationDisplayName("桌面歌词")
+        .description("主屏幕/锁屏显示当前歌词，逐句更新")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryInline, .accessoryCircular])
     }
 }
