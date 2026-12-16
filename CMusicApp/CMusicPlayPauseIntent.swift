@@ -9,7 +9,7 @@ struct CMusicPlayPauseIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         #if CMUSIC_APP
-        await MainActor.run { Player.shared.toggle() }
+        await Player.shared.toggleAndWait()
         #endif
         return .result()
     }
@@ -21,7 +21,7 @@ struct CMusicNextIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         #if CMUSIC_APP
-        await MainActor.run { Player.shared.skipNext() }
+        await Player.shared.skipNextAndWait()
         #endif
         return .result()
     }
@@ -33,7 +33,7 @@ struct CMusicPrevIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         #if CMUSIC_APP
-        await MainActor.run { Player.shared.skipPrev() }
+        await Player.shared.skipPrevAndWait()
         #endif
         return .result()
     }
