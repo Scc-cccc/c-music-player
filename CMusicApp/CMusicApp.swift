@@ -368,10 +368,21 @@ struct CoverImage: View {
 }
 
 struct SongRow: View {
-    var song:Song; var p:Player; var action:()->Void
+    var song:Song; var p:Player; var showPlay:Bool = false; var action:()->Void
+    var isCurrent: Bool { p.song?.id == song.id }
     var body: some View {
         HStack{
             CoverImage(img: song.img, colors: song.colors, size: 48)
+            if showPlay {
+                Button {
+                    if isCurrent { p.toggle() } else { action() }
+                } label: {
+                    Image(systemName: isCurrent && p.playing ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(isCurrent ? Color.green : Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
             VStack(alignment:.leading){ Text(song.title).font(.headline); Text("\(song.artist) · \(song.platform)").font(.caption).foregroundStyle(.secondary) }
             Spacer()
             Button{p.toggleFav(song)}label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}
@@ -429,7 +440,7 @@ struct QueueView: View {
         NavigationStack{
             List{
                 ForEach(Array(p.queue.enumerated()),id:\.element.id){ i,s in
-                    HStack{ SongRow(song:s,p:p){ p.playSong(s) }
+                    HStack{ SongRow(song:s,p:p,showPlay:true){ p.playSong(s) }
                         if i==p.index{ Text("正在播放").font(.caption).foregroundStyle(.green) }
                         else if i==p.index+1{ Text("下一首").font(.caption).foregroundStyle(.secondary) } }
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
