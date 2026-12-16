@@ -2339,7 +2339,7 @@ enum LyricsAPI {
                 let (data, _) = try await URLSession.shared.data(for: req)
                 return parseLRC(String(data: data, encoding: .utf8) ?? "")
             case "qs":
-                let obj = try await PlatformAPI.sodaHTTP("https://api.qishui.com/luna/pc/track/lyric?\(PlatformAPI.sodaParams())&track_id=\(PlatformAPI.q(song.rawId))", cookie)
+                let obj = try await PlatformAPI.sodaHTTP("/luna/pc/track/lyric", [("track_id", song.rawId)], cookie)
                 var text = PlatformAPI.str(obj["lyric"])
                 if text.isEmpty { text = PlatformAPI.str((obj["lyric_info"] as? [String: Any])?["lyric"]) }
                 if text.isEmpty {
@@ -3552,6 +3552,8 @@ struct SettingsView: View {
     @State private var bgBusy = false
     @State private var bgMsg = ""
     @State private var bgThumb: UIImage?
+    @State private var latency: [String: String] = [:]
+    @State private var latencyBusy: Set<String> = []
     var body: some View {
         NavigationStack{
             Form{
@@ -3568,8 +3570,18 @@ struct SettingsView: View {
                                 Text(parts.first ?? s).font(.subheadline)
                                 if parts.count>2{ Text(parts[2]).font(.caption).foregroundStyle(.secondary) }
                                 Text(parts.count>1 ? parts[1] : s).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                if let r = latency[s] {
+                                    Text(r).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
+                            Button(latencyBusy.contains(s) ? "检测中…" : "测延迟") {
+                                Haptics.tap()
+                                testLatency(s)
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .disabled(latencyBusy.contains(s))
                             Toggle("",isOn:Binding(get:{ parts.count<4 || parts[3] != "0" },
                                 set:{ on in
                                     var np=parts; while np.count<4{ np.append("") }
@@ -3765,6 +3777,42 @@ struct SettingsView: View {
                 }
             }
             .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
+        }
+    }
+    // 音源延迟检测：下载+加载脚本，有当前歌曲时再真解析一次 128k，
+    // 显示总耗时 ms；没选歌时只测下载+加载并注明
+    func testLatency(_ entry: String) {
+        guard !latencyBusy.contains(entry) else { return }
+        latencyBusy.insert(entry)
+        latency[entry] = "检测中…"
+        let song = p.song
+        Task {
+            let start = Date()
+            var note = ""
+            do {
+                let parts = entry.split(separator: "|").map(String.init)
+                guard parts.count >= 2 else { throw APIError(msg: "音源条目不对") }
+                let script = try await SourceDownload.fetch(parts[1])
+                if case .failure(let e) = await SourceEngine.shared.load(script: script, name: parts[0]) {
+                    throw APIError(msg: e)
+                }
+                SourceEngine.shared.loadedLink = parts[1]
+                if let song = song, !song.source.isEmpty {
+                    var enabledParts = parts
+                    while enabledParts.count < 4 { enabledParts.append("") }
+                    enabledParts[3] = "1"
+                    _ = try await SourceEngine.shared.resolve(song: song, sources: [enabledParts.joined(separator: "|")], quality: "128k")
+                    note = "（含解析当前歌曲）"
+                } else {
+                    note = "（下载+加载，先选一首歌可测解析）"
+                }
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                latency[entry] = "延迟 \(ms) ms\(note)"
+            } catch {
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                latency[entry] = "失败 \(ms) ms：\((error as? APIError)?.msg ?? error.localizedDescription)"
+            }
+            latencyBusy.remove(entry)
         }
     }
     func importSource() async {
@@ -4005,7 +4053,7 @@ enum PlatformAPI {
                 ["userid": cred.userid, "token": cred.token], plat: false, router: "user.service.kugou.com")
             return findAvatar(obj)
         default:
-            let obj = try? await sodaHTTP("https://api.qishui.com/luna/pc/me?\(sodaParams())", c)
+            let obj = try? await sodaHTTP("/luna/pc/me", [], c)
             return findAvatar(obj)
         }
     }
@@ -4305,47 +4353,116 @@ enum PlatformAPI {
         return list.map(kgSong)
     }
 
-    // 汽水：api.qishui.com luna/pc 接口。抖音 cookie 不一定能用，失败如实报
-    static func sodaParams() -> String {
-        let ms = Int(Date().timeIntervalSince1970 * 1000)
-        let pairs: [(String, String)] = [("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"),
-            ("geo_region", "cn"), ("os_region", "cn"), ("device_id", "\(ms)"), ("iid", "\(ms + 1)"),
-            ("version_name", "3.3.0"), ("version_code", "30030000"), ("channel", "official"),
-            ("build_mode", "master"), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
-            ("device_platform", "windows"), ("device_type", "Windows"), ("os_version", "Windows 11"), ("fp", "\(ms)")]
-        return pairs.map { "\(q($0.0))=\(q($0.1))" }.joined(separator: "&")
+    // 汽水：api.qishui.com luna/pc 接口。1000006 ERR_REQUEST_FORBIDDEN 根源：
+    // aid=386088 是 PC Web 端，旧版却配 Windows 客户端参数（device_platform=windows/
+    // channel=official/LunaPC UA）且 device_id/iid/fp 拿时间戳现编、每请求都变，
+    // 端与参数对不上被风控拒。对照可用实现（music-lib soda / qishui-api）：
+    // Web 端固定 aid=386088 + device_platform=web + channel=pc_web + Chrome UA +
+    // qishui.com Referer，cookie 只需 sessionid 一系。依次试三组组合，
+    // 成功的那组记下来后续直接用，不再每请求乱试。
+    static func sodaDeviceId() -> String {
+        let d = UserDefaults.standard
+        if let v = d.string(forKey: "sodaDeviceId"), !v.isEmpty { return v }
+        let v = String(Int64.random(in: 1_000_000_000_000_000...9_999_999_999_999_999))
+        d.set(v, forKey: "sodaDeviceId")
+        return v
     }
-    static func sodaHTTP(_ url: String, _ c: String) async throws -> [String: Any] {
-        let obj = try await http(url, cookie: c, ua: "LunaPC/3.3.0(359450208)",
-                                 headers: ["x-luna-background-type": "foreground",
-                                           "x-luna-is-background-req": "0", "x-luna-is-local-user": "1"])
-        if int(obj["status_code"]) != 0 {
-            let info = obj["status_info"] as? [String: Any] ?? [:]
-            throw APIError(msg: "汽水接口 status_code=\(str(obj["status_code"])) \(str(info["status_msg"]))。抖音 cookie 可能不能用于汽水，需汽水账号 cookie")
+    static func sodaSessionCookie(_ c: String) -> String {
+        let jar = dict(c)
+        let keep = ["sessionid", "sessionid_ss", "sid_tt", "sid_guard", "ttwid", "uid_tt", "uid_tt_ss"]
+        let parts = keep.compactMap { k in jar[k].map { "\(k)=\($0)" } }
+        return parts.isEmpty ? c : parts.joined(separator: "; ")
+    }
+    static func sodaHTTP(_ path: String, _ extra: [(String, String)], _ c: String) async throws -> [String: Any] {
+        let chromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        let webPairs: [(String, String)] = [("aid", "386088"), ("device_platform", "web"), ("channel", "pc_web")]
+        let pcPairs: [(String, String)] = [("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"),
+            ("geo_region", "cn"), ("os_region", "cn"), ("device_id", sodaDeviceId()),
+            ("iid", "27960026095955"), ("version_name", "3.7.0"), ("version_code", "30070000"),
+            ("channel", "official"), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
+            ("device_platform", "windows"), ("device_type", "Windows"), ("os_version", "Windows 11")]
+        // 组合：0 Web+全 cookie，1 Web+仅 session cookie，2 PC 客户端参数+仅 session
+        let variants: [(pairs: [(String, String)], cookie: String, ua: String, referer: String)] = [
+            (webPairs, c, chromeUA, "https://www.qishui.com/"),
+            (webPairs, sodaSessionCookie(c), chromeUA, "https://www.qishui.com/"),
+            (pcPairs, sodaSessionCookie(c), "LunaPC/3.7.0(452316191)", ""),
+        ]
+        let saved = UserDefaults.standard.integer(forKey: "sodaVariant")
+        var order = [0, 1, 2]
+        if saved >= 0, saved < 3 { order = [saved] + order.filter { $0 != saved } }
+        var errs: [String] = []
+        for vi in order {
+            let v = variants[vi]
+            let qs = (v.pairs + extra).map { "\(q($0.0))=\(q($0.1))" }.joined(separator: "&")
+            do {
+                let obj = try await http("https://api.qishui.com\(path)?\(qs)", cookie: v.cookie,
+                                         referer: v.referer, ua: v.ua,
+                                         headers: ["Accept": "application/json"])
+                let code = int(obj["status_code"])
+                if code == 0 {
+                    UserDefaults.standard.set(vi, forKey: "sodaVariant")
+                    return obj
+                }
+                let info = obj["status_info"] as? [String: Any] ?? [:]
+                errs.append("\(code) \(str(info["status_msg"]))")
+            } catch {
+                errs.append((error as? APIError)?.msg ?? error.localizedDescription)
+            }
         }
-        return obj
+        throw APIError(msg: "汽水接口被拒（\(errs.joined(separator: "；"))）。登录可能过期，账号页退出汽水重新扫码登录再试")
     }
     static func sodaCover(_ d: [String: Any]) -> String {
         let cover = d["url_cover"] as? [String: Any] ?? [:]
         return (cover["urls"] as? [String])?.first ?? ""
     }
-    static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
-        let me = try await sodaHTTP("https://api.qishui.com/luna/pc/me?\(sodaParams())", c)
-        let uid = str((me["my_info"] as? [String: Any])?["id"])
-        guard !uid.isEmpty else { throw APIError(msg: "汽水没拿到账号 id，cookie 可能不是汽水的") }
-        let obj = try await sodaHTTP("https://api.qishui.com/luna/pc/user/playlist?\(sodaParams())&user_id=\(q(uid))&cursor=&count=50", c)
-        let list = dicts(obj["playlists"])
-        if list.isEmpty { throw APIError(msg: "汽水歌单为空") }
+    static func sodaPlaylistList(_ obj: [String: Any]) -> [[String: Any]] {
+        var list = dicts(obj["playlists"])
+        if list.isEmpty { list = dicts((obj["data"] as? [String: Any])?["playlists"]) }
+        if list.isEmpty { list = dicts(obj["collection_playlists"]) }
+        if list.isEmpty { list = dicts(obj["items"]) }
+        // 有的接口每项包一层 entity.playlist，剥出来
         return list.map { d in
+            if let pl = (d["entity"] as? [String: Any])?["playlist"] as? [String: Any] { return pl }
+            if let pl = d["playlist"] as? [String: Any], str(d["id"]).isEmpty { return pl }
+            return d
+        }.filter { !str($0["id"]).isEmpty }
+    }
+    static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        var errs: [String] = []
+        // 先试收藏歌单接口（不用 uid），不行再 me 拿 uid 走 user/playlist
+        do {
+            let obj = try await sodaHTTP("/luna/pc/me/collection/playlist",
+                                         [("cursor", ""), ("count", "50")], c)
+            let list = sodaPlaylistList(obj)
+            if !list.isEmpty { return sodaMapPlaylists(list) }
+            errs.append("收藏歌单为空")
+        } catch { errs.append((error as? APIError)?.msg ?? error.localizedDescription) }
+        let me = try await sodaHTTP("/luna/pc/me", [], c)
+        var uid = str((me["my_info"] as? [String: Any])?["id"])
+        if uid.isEmpty { uid = str((me["user"] as? [String: Any])?["id"]) }
+        if uid.isEmpty { uid = str(((me["data"] as? [String: Any])?["my_info"] as? [String: Any])?["id"]) }
+        guard !uid.isEmpty else {
+            throw APIError(msg: "汽水没拿到账号 id（\(errs.joined(separator: "；"))），退出重新扫码登录")
+        }
+        let obj = try await sodaHTTP("/luna/pc/user/playlist",
+                                     [("user_id", uid), ("cursor", ""), ("count", "50")], c)
+        let list = sodaPlaylistList(obj)
+        if list.isEmpty { throw APIError(msg: "汽水歌单为空") }
+        return sodaMapPlaylists(list)
+    }
+    static func sodaMapPlaylists(_ list: [[String: Any]]) -> [PlaylistInfo] {
+        list.map { d in
             PlaylistInfo(id: "qs-\(str(d["id"]))", rawId: str(d["id"]),
-                         name: str(d["title"] ?? d["public_title"]), cover: sodaCover(d),
+                         name: str(d["title"] ?? d["public_title"] ?? d["name"]), cover: sodaCover(d),
                          count: int(d["count_tracks"] ?? (d["resource_cnt"] as? [String: Any])?["track_cnt"]), platform: "汽水")
         }
     }
     static func sodaTracks(_ c: String, _ id: String) async throws -> [Song] {
-        let obj = try await sodaHTTP("https://api.qishui.com/luna/pc/playlist/detail?\(sodaParams())&playlist_id=\(q(id))&cursor=&count=100", c)
+        let obj = try await sodaHTTP("/luna/pc/playlist/detail", [("playlist_id", id), ("cursor", ""), ("cnt", "100")], c)
         var out: [Song] = []
-        for item in dicts(obj["media_resources"]) where str(item["type"]) == "track" {
+        let resources = dicts(obj["media_resources"]).isEmpty
+            ? dicts((obj["playlist"] as? [String: Any])?["media_resources"]) : dicts(obj["media_resources"])
+        for item in resources where str(item["type"]) == "track" || item["entity"] != nil {
             let entity = item["entity"] as? [String: Any] ?? [:]
             let wrapper = entity["track_wrapper"] as? [String: Any] ?? [:]
             let t = wrapper["track"] as? [String: Any] ?? [:]
