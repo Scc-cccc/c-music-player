@@ -1161,26 +1161,17 @@ let platforms:[Platform]=[
     // 成功下发 sessionid 等 cookie）。实测取码+等待状态通；扫码后若触发短信验证（MFA）
     // 本版不走验证流程，如实提示用 PC 网页登录。
     func sodaQR() async {
-        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.1.0 Chrome/136.0.7103.59 Electron/36.4.0-rs.22.release.main.1 TTElectron/36.4.0-rs.22.release.main.1 Safari/537.36"
-        var deviceId = UserDefaults.standard.string(forKey: "soda_device_id") ?? ""
-        if deviceId.isEmpty {
-            deviceId = String(Int(Date().timeIntervalSince1970 * 1000))
-            UserDefaults.standard.set(deviceId, forKey: "soda_device_id")
-        }
-        let installId = String((Int(deviceId) ?? 0) + 1)
-        let trace = String(format: "%08x", UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970 * 1000)))
-        let base: [(String, String)] = [("passport_jssdk_version", "2.4.13"), ("passport_jssdk_type", "normal"),
-            ("is_from_ttaccountsdk", "1"), ("aid", "386088"), ("language", "zh"),
-            ("account_sdk_source", "web"), ("p_js_v", "2.4.13"), ("p_js_t", "pro"),
-            ("p_zt", "3.3.5"), ("p_ver", "1.0.29"), ("request_host", "app%3A%2F%2Fresources"),
-            ("p_bd", "1.0.0.41"), ("biz_trace_id", trace), ("is_new_login", "1"),
-            ("is_from_iesaccountsaas", "1"), ("device_id", deviceId), ("install_id", installId),
-            ("did", deviceId), ("iid", installId), ("device_platform", "PC"), ("version_code", "3.3.0")]
+        // 参数对齐实测可用的精简版：多带 device 参数和假 bd-ticket-guard 头
+        // 会在扫码确认后触发 error_code=7 限流，卡在「接口冷却中」登不进去。
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
         func enc(_ pairs: [(String, String)]) -> String {
             pairs.map { "\($0.0)=\(PlatformAPI.q($0.1))" }.joined(separator: "&")
         }
-        let createURL = "https://api.qishui.com/passport/web/get_qrcode/?" + enc(base + [("next", "https://api.qishui.com"),
-            ("need_logo", "false"), ("need_short_url", "false"), ("is_frontier", "true")])
+        let createURL = "https://api.qishui.com/passport/web/get_qrcode/?" + enc([
+            ("passport_jssdk_version", "2.4.13"), ("passport_jssdk_type", "normal"),
+            ("is_from_ttaccountsdk", "1"), ("aid", "386088"),
+            ("next", "https://api.qishui.com"), ("need_logo", "false"),
+            ("need_short_url", "false"), ("is_new_login", "1")])
         let (data, _, cookie0) = await req(createURL, ua: ua, headers: ["Accept": "application/json, text/javascript"])
         let obj = json(data)
         let d = obj["data"] as? [String: Any] ?? [:]
@@ -1195,20 +1186,35 @@ let platforms:[Platform]=[
                 : PlatformAPI.str(d["qrcode_index_url"]))
         status = "等待扫码"
         var cookies = PlatformAPI.dict(cookie0)
-        let checkURL = "https://api.qishui.com/passport/web/check_qrconnect/?" + enc(base)
+        let checkURL = "https://api.qishui.com/passport/web/check_qrconnect/?" + enc([
+            ("passport_jssdk_version", "2.4.13"), ("passport_jssdk_type", "normal"),
+            ("is_from_ttaccountsdk", "1"), ("aid", "386088"), ("iid", "27960026095955")])
         let form = enc([("need_logo", "false"), ("need_short_url", "false"), ("is_frontier", "true"),
                         ("token", token), ("is_new_login", "1"), ("next", "https://api.qishui.com")])
         let headers = ["Accept": "application/json, text/javascript",
-                       "Content-Type": "application/x-www-form-urlencoded",
-                       "bd-ticket-guard-version": "2", "bd-ticket-guard-iteration-version": "2",
-                       "bd-ticket-guard-ree-public-key": "BAnIxKL96Jby5x+Um9i7HZ2c8O6lfZJRxm6yk73Mqcr06l2qIw2iqu2Mtm3U/6OI98usukA9dqxUlsctVWK9rKA=",
-                       "bd-ticket-guard-server-cert-sn": "0"]
-        for _ in 0..<100 {
+                       "Content-Type": "application/x-www-form-urlencoded"]
+        // 二维码有效期约 300 秒；按截止时间轮询，限流退避不丢已扫码/已确认状态
+        let expire = PlatformAPI.int(d["expire_time"])
+        let deadline = expire > 0 ? Date(timeIntervalSince1970: TimeInterval(expire)) : Date().addingTimeInterval(300)
+        var confirmed = false
+        var scanned = false
+        var backoff: UInt64 = 2_000_000_000
+        while Date() < deadline {
             if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: backoff)
             let cookieStr = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-            let (cd, _, cc) = await req(checkURL, cookie: cookieStr, method: "POST", body: form, ua: ua, headers: headers)
+            let (cd, respHeaders, cc) = await req(checkURL, cookie: cookieStr, method: "POST", body: form, ua: ua, headers: headers)
             for (k, v) in PlatformAPI.dict(cc) { cookies[k] = v }
+            // HTTPCookie 解析可能丢多条 Set-Cookie 里的 sessionid，再从原始头兜底抓
+            if let raw = respHeaders["Set-Cookie"] ?? respHeaders["set-cookie"] {
+                for name in ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"] where cookies[name] == nil {
+                    if let r = raw.range(of: name + "=") {
+                        let rest = raw[r.upperBound...]
+                        let val = rest.split(whereSeparator: { $0 == ";" || $0 == "," }).first.map(String.init) ?? ""
+                        if !val.isEmpty { cookies[name] = val }
+                    }
+                }
+            }
             if cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil
                 || cookies["sid_tt"] != nil || cookies["sid_guard"] != nil {
                 saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
@@ -1217,16 +1223,23 @@ let platforms:[Platform]=[
             let co = json(cd)
             let cdata = co["data"] as? [String: Any] ?? [:]
             let errCode = PlatformAPI.int(cdata["error_code"])
+            let st = PlatformAPI.str(cdata["status"])
+            if st == "scanned" { scanned = true }
+            if st == "confirmed" { scanned = true; confirmed = true }
             if errCode == 7 {
-                status = "接口冷却中，稍等…"
-                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                // 限流：退避降频（2s→5s→10s→20s 封顶），状态文案保留进度不回退
+                backoff = min(backoff * 2 + 1_000_000_000, 20_000_000_000)
+                status = confirmed ? "已扫码确认，等待登录结果（接口限流，自动重试）"
+                    : scanned ? "已扫码，请在手机上确认登录（接口限流，自动重试）"
+                    : "等待扫码（接口限流，自动重试）"
                 continue
             }
+            backoff = 2_000_000_000
             if PlatformAPI.str(cdata["account_flow"]) == "verify" || errCode == 2046 {
                 status = "已扫码，但汽水要求短信验证，本版走不了。用下面 PC 网页登录完成。"
                 return
             }
-            switch PlatformAPI.str(cdata["status"]) {
+            switch st {
             case "scanned": status = "已扫码，请在手机上确认登录"
             case "confirmed": status = "已扫码确认，等待登录结果"
             case "expired": status = "二维码过期，点刷新二维码"; return
@@ -1235,11 +1248,11 @@ let platforms:[Platform]=[
                 status = "扫码登录失败：\(msg)（code=\(errCode)），刷新重试或用 PC 网页登录"
                 return
             default:
-                if errCode != 0 {
+                if errCode != 0 && !confirmed && !scanned {
                     status = "扫码登录失败（code=\(errCode)），刷新重试或用 PC 网页登录"
                     return
                 }
-                if status != "已扫码，请在手机上确认登录" { status = "等待扫码" }
+                if !scanned { status = "等待扫码" }
             }
         }
         status = "二维码过期，点刷新二维码"
