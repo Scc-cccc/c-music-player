@@ -41,7 +41,7 @@ func hex(_ s:String)->Color{
         guard !queue.isEmpty else{return}
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        if audio==nil || loadedIndex!=index { loadCurrent() }
+        if audio==nil || loadedIndex != index { loadCurrent() }
         guard let a=audio else{ playing=false; return }
         if a.currentTime>=duration-0.1 { a.currentTime=0 }
         a.play(); playing=true; startTimer()
@@ -49,7 +49,7 @@ func hex(_ s:String)->Color{
     func pause(){ audio?.pause(); playing=false; timer?.invalidate() }
     func seek(_ p:Double){
         progress=min(1,max(0,p))
-        if audio==nil || loadedIndex!=index { loadCurrent() }
+        if audio==nil || loadedIndex != index { loadCurrent() }
         audio?.currentTime=progress*duration
     }
     func next(){ guard !queue.isEmpty else{return}; index=(index+1)%queue.count; restart() }
@@ -509,7 +509,7 @@ struct SettingsView: View {
                 let code=(resp as? HTTPURLResponse)?.statusCode ?? 0
                 let text=String(data:data,encoding:.utf8) ?? ""
                 let head=text.trimmingCharacters(in:.whitespacesAndNewlines).prefix(1)
-                if code==200 && head!="{" && head!="<" && text.count>100 { js=text; break }
+                if code==200 && head != "{" && head != "<" && text.count>100 { js=text; break }
                 lastErr="HTTP \(code)，下载到的不是脚本"
             }catch{ lastErr=error.localizedDescription }
         }
