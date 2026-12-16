@@ -20,6 +20,17 @@ struct Song: Identifiable, Codable, Hashable {
 
 let emptySong = Song(id: "empty", title: "还没有选歌", artist: "去歌单或搜索选一首", album: "", colors: ["312E81", "7C3AED", "0EA5E9"], lyrics: [], platform: "")
 
+// 封面链接归一化：网易云 picUrl 是 http（ATS 直接拦，AsyncImage/取色全失败）、酷狗带 {size} 占位、有的协议相对
+func coverURL(_ raw: String) -> URL? {
+    var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.isEmpty { return nil }
+    t = t.replacingOccurrences(of: "{size}", with: "300")
+    if t.hasPrefix("//") { t = "https:" + t }
+    if t.hasPrefix("http://") { t = "https://" + String(t.dropFirst(7)) }
+    if t.contains("music.126.net"), !t.contains("?") { t += "?param=300y300" }
+    return URL(string: t)
+}
+
 func hex(_ s:String)->Color{
     var v:UInt64=0; Scanner(string:s).scanHexInt64(&v)
     return Color(red:Double((v>>16)&255)/255,green:Double((v>>8)&255)/255,blue:Double(v&255)/255)
@@ -37,6 +48,9 @@ func hex(_ s:String)->Color{
     @Published var lyricLines: [LyricLine] = []
     @Published var lyricMsg = ""
     private var colorCache: [String: [String]] = [:]
+    @Published var coverThumb: Data? = nil
+    private var thumbCache: [String: Data] = [:]
+    private var lastSentLyric = "\u{1}"
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
@@ -55,6 +69,12 @@ func hex(_ s:String)->Color{
         return song?.durationSec ?? 0
     }
     func toggle() { playing ? pause() : play() }
+    func skipNext() { playing = true; next() }
+    func skipPrev() { playing = true; prev() }
+    var currentLyric: String {
+        let now = progress * duration
+        return lyricLines.last(where: { $0.time <= now })?.text ?? ""
+    }
     func playSong(_ s: Song, all: [Song]? = nil) {
         if let all = all, !all.isEmpty {
             queue = all
@@ -125,6 +145,7 @@ func hex(_ s:String)->Color{
                 guard let s = self, s.playing, let av = s.av else { return }
                 let t = av.currentTime().seconds
                 if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
+                if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
                 if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0,
                    t >= item.duration.seconds - 0.3 { s.next() }
             }
@@ -139,22 +160,51 @@ func hex(_ s:String)->Color{
             guard self.song?.id == targetId else { return }
             self.lyricLines = lines
             self.lyricMsg = lines.isEmpty ? "暂无歌词" : ""
+            self.syncLiveActivity()
         }
     }
     func refreshCoverColors() {
-        guard let cur = song, !cur.img.isEmpty, let url = URL(string: cur.img) else { coverColors = []; return }
-        if let cached = colorCache[cur.id] { coverColors = cached; return }
-        coverColors = []
+        coverThumb = nil
+        guard let cur = song, let url = coverURL(cur.img) else { coverColors = []; return }
+        if let cached = colorCache[cur.id] { coverColors = cached }
+        if let thumb = thumbCache[cur.id] { coverThumb = thumb }
+        if colorCache[cur.id] != nil, thumbCache[cur.id] != nil { syncLiveActivity(); return }
+        if colorCache[cur.id] == nil { coverColors = [] }
         let targetId = cur.id
         Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
+            var req = URLRequest(url: url)
+            req.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
                   let image = UIImage(data: data) else { return }
+            guard self.song?.id == targetId else { return }
+            if let thumb = Player.makeThumb(image) {
+                self.thumbCache[targetId] = thumb
+                self.coverThumb = thumb
+            }
             let cols = Player.extractColors(image)
-            guard self.song?.id == targetId, !cols.isEmpty else { return }
-            self.colorCache[targetId] = cols
-            withAnimation(.easeInOut(duration: 2.5)) { self.coverColors = cols }
+            if !cols.isEmpty {
+                self.colorCache[targetId] = cols
+                withAnimation(.easeInOut(duration: 2.5)) { self.coverColors = cols }
+            }
             self.syncLiveActivity()
         }
+    }
+    // 灵动岛封面缩略图：ContentState 上限约 4KB，压到 2.8KB 内
+    static func makeThumb(_ image: UIImage) -> Data? {
+        for side in [64.0, 52.0, 44.0, 36.0] {
+            let size = CGSize(width: side, height: side)
+            let renderer = UIGraphicsImageRenderer(size: size)
+            let small = renderer.image { _ in
+                let scale = max(side / image.size.width, side / image.size.height)
+                let w = image.size.width * scale, h = image.size.height * scale
+                image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
+            }
+            for q in [0.6, 0.45, 0.32] {
+                if let d = small.jpegData(compressionQuality: q), d.count <= 2800 { return d }
+            }
+        }
+        return nil
     }
     static func extractColors(_ image: UIImage) -> [String] {
         guard let cg = image.cgImage else { return [] }
@@ -194,7 +244,8 @@ func hex(_ s:String)->Color{
             let remain = max(0, duration * (1 - progress))
             if remain > 0 { end = Date().addingTimeInterval(remain) }
         }
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: progress, endDate: end)
+        lastSentLyric = currentLyric
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: progress, endDate: end, lyric: currentLyric, coverData: coverThumb)
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
         if let act = liveActivity {
             Task { await act.update(ActivityContent(state: state, staleDate: nil)) }
@@ -206,7 +257,7 @@ func hex(_ s:String)->Color{
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
         guard let act = liveActivity else { return }
         liveActivity = nil
-        let state = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil)
+        let state = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil, lyric: "", coverData: nil)
         Task { await act.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate) }
     }
     func toggleFav(_ s: Song) {
@@ -293,7 +344,7 @@ struct Vinyl: View {
             // 中间封面（圆形裁切）+ 金属压环
             ZStack {
                 Circle().fill(LinearGradient(colors: labelColors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
-                if !song.img.isEmpty, let url = URL(string: song.img) {
+                if let url = coverURL(song.img) {
                     AsyncImage(url: url) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
                     }
@@ -501,7 +552,7 @@ struct CoverImage: View {
         ZStack {
             RoundedRectangle(cornerRadius: radius)
                 .fill(LinearGradient(colors: colors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
-            if !img.isEmpty, let url = URL(string: img) {
+            if let url = coverURL(img) {
                 AsyncImage(url: url) { phase in
                     if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
                 }
@@ -513,7 +564,7 @@ struct CoverImage: View {
 }
 
 struct SongRow: View {
-    var song:Song; var p:Player; var showPlay:Bool = false; var action:()->Void
+    var song:Song; var p:Player; var showPlay:Bool = true; var action:()->Void
     var isCurrent: Bool { p.song?.id == song.id }
     var body: some View {
         HStack{
@@ -526,11 +577,11 @@ struct SongRow: View {
                         .font(.system(size: 30))
                         .foregroundStyle(isCurrent ? Color.green : Color.primary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
             }
             VStack(alignment:.leading){ Text(song.title).font(.headline); Text("\(song.artist) · \(song.platform)").font(.caption).foregroundStyle(.secondary) }
             Spacer()
-            Button{p.toggleFav(song)}label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}
+            Button{p.toggleFav(song)}label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}.buttonStyle(.borderless)
         }.contentShape(Rectangle()).onTapGesture{action()}
     }
 }
@@ -553,12 +604,22 @@ struct LibraryView: View {
                             VStack(alignment:.leading){
                                 ZStack {
                                 RoundedRectangle(cornerRadius: 18).fill(LinearGradient(colors: s.colors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
-                                if !s.img.isEmpty, let url = URL(string: s.img) {
+                                if let url = coverURL(s.img) {
                                     AsyncImage(url: url) { phase in
                                         if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
                                     }
                                 }
                             }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 18))
+                            .overlay(alignment: .bottomTrailing) {
+                                Button {
+                                    if p.song?.id == s.id { p.toggle() } else { p.playSong(s) }
+                                } label: {
+                                    Image(systemName: p.song?.id == s.id && p.playing ? "pause.circle.fill" : "play.circle.fill")
+                                        .font(.system(size: 34)).foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                                }
+                                .buttonStyle(.plain).padding(8)
+                            }
                                 Text(s.album).font(.headline); Text(s.artist).font(.caption).foregroundStyle(.secondary)
                             }.onTapGesture{ p.playSong(s) }
                         } }.padding() }
@@ -982,7 +1043,8 @@ struct SearchView: View {
             guard let id=d["id"] as? Int, let name=d["name"] as? String else{return nil}
             let artists=(d["artists"] as? [[String:Any]])?.compactMap{$0["name"] as? String}.joined(separator:"/") ?? ""
             let album=(d["album"] as? [String:Any])?["name"] as? String ?? ""
-            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:[],platform:"网易云",source:"wy",rawId:"\(id)")
+            let pic=(d["album"] as? [String:Any])?["picUrl"] as? String ?? ""
+            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:[],platform:"网易云",source:"wy",rawId:"\(id)",img:pic)
         }
         msg=results.isEmpty ? "没搜到" : "点歌曲加入待放（播放需导入音源解析）"
     }
@@ -1637,6 +1699,7 @@ struct PlaylistsView: View {
                     Section(sec.0) {
                         if !sec.2.isEmpty { Text(sec.2).font(.caption).foregroundStyle(.secondary) }
                         ForEach(sec.1) { pl in
+                            HStack {
                             NavigationLink {
                                 PlaylistDetailView(p: p, playlist: pl)
                             } label: {
@@ -1647,6 +1710,17 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                                         Text(pl.count > 0 ? "\(pl.count) 首" : pl.platform).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
+                            }
+                            Button {
+                                Task {
+                                    if let tracks = try? await PlatformAPI.tracks(pl), let first = tracks.first {
+                                        p.playSong(first, all: tracks)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "play.circle.fill").font(.system(size: 30))
+                            }
+                            .buttonStyle(.borderless)
                             }
                         }
                     }
