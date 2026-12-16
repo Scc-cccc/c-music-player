@@ -54,6 +54,8 @@ func hex(_ s:String)->Color{
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
+    @Published var repeatMode: Int = UserDefaults.standard.integer(forKey: "repeatMode")
+    @Published var shuffle: Bool = UserDefaults.standard.bool(forKey: "shuffle")
     private var av: AVPlayer?
     private var loadedURL = ""
     private var timer: Timer?
@@ -130,7 +132,30 @@ func hex(_ s:String)->Color{
         }
         syncLiveActivity()
     }
-    func next() { guard !queue.isEmpty else { return }; index = (index + 1) % queue.count; restart() }
+    func cycleRepeat() { repeatMode = (repeatMode + 1) % 3; UserDefaults.standard.set(repeatMode, forKey: "repeatMode") }
+    func toggleShuffle() { shuffle.toggle(); UserDefaults.standard.set(shuffle, forKey: "shuffle") }
+    func next() {
+        guard !queue.isEmpty else { return }
+        if shuffle, queue.count > 1 {
+            var i = index
+            while i == index { i = Int.random(in: 0..<queue.count) }
+            index = i
+        } else {
+            index = (index + 1) % queue.count
+        }
+        restart()
+    }
+    func autoNext() {
+        guard !queue.isEmpty else { return }
+        if repeatMode == 1 { restart(); return }
+        if shuffle { next(); return }
+        if index >= queue.count - 1 {
+            if repeatMode == 2 { index = 0; restart() }
+            else { pause(); progress = 0; syncLiveActivity() }
+        } else {
+            index += 1; restart()
+        }
+    }
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
@@ -147,7 +172,7 @@ func hex(_ s:String)->Color{
                 if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
                 if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
                 if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0,
-                   t >= item.duration.seconds - 0.3 { s.next() }
+                   t >= item.duration.seconds - 0.3 { s.autoNext() }
             }
         }
     }
@@ -414,6 +439,21 @@ struct ContentView: View {
                     Slider(value:Binding(get:{p.progress},set:{p.seek($0)}),in:0...1).tint(.white)
                     HStack{ Text(fmt(p.progress*p.duration)); Spacer(); Text(fmt(p.duration)) }
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
+                    HStack{
+                        Button{ p.cycleRepeat() }label:{
+                            HStack(spacing:4){
+                                Image(systemName: p.repeatMode == 1 ? "repeat.1" : "repeat").font(.system(size:16))
+                                Text(p.repeatMode == 0 ? "顺序" : (p.repeatMode == 1 ? "单曲循环" : "列表循环")).font(.caption)
+                            }.frame(height:32).foregroundStyle(p.repeatMode == 0 ? .white.opacity(0.55) : .green)
+                        }.buttonStyle(SpringButton())
+                        Spacer()
+                        Button{ p.toggleShuffle() }label:{
+                            HStack(spacing:4){
+                                Image(systemName:"shuffle").font(.system(size:16))
+                                Text("随机").font(.caption)
+                            }.frame(height:32).foregroundStyle(p.shuffle ? .green : .white.opacity(0.55))
+                        }.buttonStyle(SpringButton())
+                    }
                 }.padding(.horizontal,24)
                 HStack{
                     Button{if let cur2 = p.song{ p.toggleFav(cur2) }}label:{Image(systemName:(p.song.map{ p.favorites.contains($0.id) } ?? false) ? "heart.fill":"heart").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}
