@@ -31,7 +31,7 @@ func hex(_ s:String)->Color{
     // 用 AVAudioPlayer 播内存生成的 wav，不再用 AVAudioEngine：
     // 旧写法把 44100 单声道 buffer schedule 到默认格式(立体声)连接的 node 上，格式不一致直接崩。
     private var audio:AVAudioPlayer?
-    private var loadedIndex=-1
+    private var loadedIndex = -1
     private var timer:Timer?
     private var wavCache:[Int:Data]=[:]
     var song:Song{ queue[min(index,max(0,queue.count-1))] }
@@ -419,7 +419,7 @@ struct WebViewBox: UIViewRepresentable {
     var model:LoginModel
     func makeUIView(context:Context)->WKWebView{
         let cfg=WKWebViewConfiguration()
-        cfg.websiteDataStore=.default()
+        cfg.websiteDataStore = .default()
         let w=WKWebView(frame:.zero,configuration:cfg)
         w.customUserAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
         w.navigationDelegate=model
