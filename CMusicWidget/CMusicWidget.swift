@@ -15,7 +15,7 @@ struct CoverView: View {
     var body: some View {
         Group {
             if let data = state.coverData, let ui = UIImage(data: data) {
-                Image(uiImage: ui).resizable().scaledToFill()
+                Image(uiImage: ui).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22)
                     .fill(LinearGradient(colors: (state.colors.isEmpty ? ["7C3AED"] : state.colors).map(widgetHex),
