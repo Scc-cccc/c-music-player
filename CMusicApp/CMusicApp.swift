@@ -323,10 +323,10 @@ struct Platform: Identifiable {
     var id:String{name}
 }
 let platforms:[Platform]=[
-    Platform(name:"网易云",url:"https://music.163.com/#/login",domain:"163.com",loginCookies:["MUSIC_U"],hint:"在网易云页面扫码或手机号登录"),
-    Platform(name:"QQ音乐",url:"https://y.qq.com/n/ryqq/profile",domain:"qq.com",loginCookies:["qqmusic_key","qm_keyst","p_skey"],hint:"在 QQ音乐页面点登录，QQ/微信扫码"),
-    Platform(name:"酷狗",url:"https://www.kugou.com/",domain:"kugou.com",loginCookies:["KuGoo","token"],hint:"在酷狗页面右上角点登录"),
-    Platform(name:"汽水",url:"https://www.douyin.com/",domain:"douyin.com",loginCookies:["sessionid","sessionid_ss","sid_tt"],hint:"汽水用抖音账号，在抖音页面登录"),
+    Platform(name:"网易云",url:"https://music.163.com/",domain:"163.com",loginCookies:["MUSIC_U"],hint:"PC 版页面，点右上角登录，扫码或手机号登录"),
+    Platform(name:"QQ音乐",url:"https://y.qq.com/",domain:"qq.com",loginCookies:["qqmusic_key","qm_keyst","p_skey"],hint:"PC 版页面，点右上角登录，QQ/微信扫码"),
+    Platform(name:"酷狗",url:"https://www.kugou.com/",domain:"kugou.com",loginCookies:["KuGoo","token"],hint:"PC 版页面，右上角点登录"),
+    Platform(name:"汽水",url:"https://www.douyin.com/",domain:"douyin.com",loginCookies:["sessionid","sessionid_ss","sid_tt"],hint:"汽水用抖音账号，PC 版抖音页面右上角登录"),
 ]
 
 struct AccountView: View {
@@ -420,8 +420,12 @@ struct WebViewBox: UIViewRepresentable {
     func makeUIView(context:Context)->WKWebView{
         let cfg=WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
+        // PC 版页面：注入 viewport 按 1280 宽渲染并缩放适配手机宽度，可双指放大操作
+        let js="var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}m.content='width=1280,user-scalable=yes,maximum-scale=5';"
+        cfg.userContentController.addUserScript(WKUserScript(source:js,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
         let w=WKWebView(frame:.zero,configuration:cfg)
-        w.customUserAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        w.customUserAgent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+        w.allowsMagnification=true
         w.navigationDelegate=model
         model.webView=w
         if let u=URL(string:model.platform.url){ w.load(URLRequest(url:u)) }
@@ -476,7 +480,7 @@ struct SettingsView: View {
                     TextField("音源链接（.js 脚本地址）",text:$link).autocorrectionDisabled()
                         .textInputAutocapitalization(.never).keyboardType(.URL)
                     Button(busy ? "导入中…" : "从链接导入"){ Task{ await importSource() } }.disabled(busy)
-                    Button("填入示例链接"){ link="https://raw.githubusercontent.com/dialen2/lx-music-source/main/lx-source.js" }
+                    Button("填入示例链接"){ link="https://cdn.jsdelivr.net/gh/dialen2/lx-music-source@main/lx-source.js" }
                     if !msg.isEmpty{ Text(msg).font(.caption).foregroundStyle(.secondary) }
                     ForEach(p.sources,id:\.self){ s in
                         let parts=s.split(separator:"|",maxSplits:2).map(String.init)
@@ -497,8 +501,10 @@ struct SettingsView: View {
         guard trimmed.hasPrefix("http") else{ msg="链接不对，要 http 开头的 .js 地址"; return }
         msg="下载脚本中…"
         // 1) 下载脚本内容（不是把链接当脚本跑）；raw.githubusercontent 国内常被拦/回 JSON，自动换 jsdelivr 镜像
-        var candidates=[trimmed]
+        // raw 链接优先走 jsdelivr 镜像（国内 raw 不通），镜像失败再试原链接
+        var candidates:[String]=[]
         if let m=mirrorURL(trimmed){ candidates.append(m) }
+        candidates.append(trimmed)
         var js:String?; var lastErr=""
         for c in candidates{
             guard let url=URL(string:c) else{continue}
