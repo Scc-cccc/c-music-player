@@ -61,6 +61,79 @@ func hex(_ s:String)->Color{
     private var pendingSeek: Double? = nil
     private var timer: Timer?
     private var liveActivity: Activity<CMusicActivityAttributes>?
+    private var rateObs: NSKeyValueObservation?
+    private var statusObs: NSKeyValueObservation?
+    private var wasPlayingBeforeInterruption = false
+    private var lastPlayAt = Date.distantPast
+    private var lyricTask: Task<Void, Never>?
+    private var pendingActivityState: CMusicActivityAttributes.ContentState?
+    private var activityUpdateTask: Task<Void, Never>?
+    init() { registerAudioObservers() }
+    // 被其他软件打断（来电/其他播放器抢音频/耳机拔出）时，playing 必须跟着真停，
+    // 所有播放按钮和灵动岛都读 playing，不许假装在播
+    private func registerAudioObservers() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
+            let optRaw = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor in self?.handleInterruption(typeRaw: typeRaw, optRaw: optRaw) }
+        }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let reasonRaw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor in self?.handleRouteChange(reasonRaw: reasonRaw) }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.wasPlayingBeforeInterruption = false
+                self.av?.pause(); self.av = nil; self.loadedURL = ""
+                self.playing = false; self.timer?.invalidate(); self.lyricTask?.cancel()
+                self.syncLiveActivity()
+            }
+        }
+    }
+    private func handleInterruption(typeRaw: UInt, optRaw: UInt) {
+        guard let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        if type == .began {
+            if playing { wasPlayingBeforeInterruption = true }
+            systemPause()
+        } else if type == .ended {
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
+            let resume = wasPlayingBeforeInterruption && shouldResume && song != nil
+            wasPlayingBeforeInterruption = false
+            if resume { play() } else if playing { systemPause() } else { syncLiveActivity() }
+        }
+    }
+    private func handleRouteChange(reasonRaw: UInt) {
+        guard let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
+        // 耳机/蓝牙断开：系统惯例暂停，不自动恢复
+        if reason == .oldDeviceUnavailable, playing { pause() }
+    }
+    private func systemPause() {
+        av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel()
+        syncLiveActivity()
+    }
+    private func observePlayer(_ player: AVPlayer) {
+        rateObs?.invalidate(); statusObs?.invalidate()
+        rateObs = player.observe(\.rate, options: [.new]) { [weak self] pl, _ in
+            Task { @MainActor in self?.checkPlayerStopped(pl) }
+        }
+        statusObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
+            Task { @MainActor in self?.checkPlayerStopped(pl) }
+        }
+    }
+    // rate 变 0 且状态 paused（不是缓冲 waiting、不是播完、不是刚按下播放）= 被系统/其他软件停了
+    private func checkPlayerStopped(_ player: AVPlayer) {
+        guard playing, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
+        guard Date().timeIntervalSince(lastPlayAt) > 1.0 else { return }
+        if duration > 0 {
+            let remain = duration - player.currentTime().seconds
+            if remain.isFinite, remain <= 1.0 { return }
+        }
+        wasPlayingBeforeInterruption = false
+        msg = "已被其他应用打断，暂停中"
+        systemPause()
+    }
     static func loadFavSongs() -> [Song] {
         guard let d = UserDefaults.standard.data(forKey: "favSongs"),
               let v = try? JSONDecoder().decode([Song].self, from: d) else { return [] }
@@ -93,8 +166,14 @@ func hex(_ s:String)->Color{
     }
     func play() {
         guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; endLiveActivity(); return }
-        try? AVAudioSession.sharedInstance().setCategory(.playback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            playing = false; timer?.invalidate(); lyricTask?.cancel()
+            msg = "音频被其他应用占用，已暂停"
+            syncLiveActivity(); return
+        }
         if let u = cur.url, !u.isEmpty {
             start(url: u)
         } else {
@@ -122,15 +201,20 @@ func hex(_ s:String)->Color{
             av?.pause()
             av = AVPlayer(playerItem: AVPlayerItem(url: u))
             loadedURL = url
+            if let player = av { observePlayer(player) }
         }
         if let target = pendingSeek {
             pendingSeek = nil
             if duration > 0 { progress = min(1, target / duration) }
             av?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
+        lastPlayAt = Date(); msg = ""
         av?.play(); playing = true; startTimer(); syncLiveActivity()
     }
-    func pause() { av?.pause(); playing = false; timer?.invalidate(); syncLiveActivity() }
+    func pause() {
+        wasPlayingBeforeInterruption = false
+        av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
+    }
     func seek(_ p: Double) {
         progress = min(1, max(0, p))
         if duration > 0, let av = av {
@@ -148,6 +232,7 @@ func hex(_ s:String)->Color{
             av.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 Task { @MainActor in self?.syncLiveActivity() }
             }
+            lastPlayAt = Date()
             av.play(); playing = true; startTimer()
         } else {
             pendingSeek = target
@@ -157,6 +242,18 @@ func hex(_ s:String)->Color{
     }
     func cycleRepeat() { repeatMode = (repeatMode + 1) % 3; UserDefaults.standard.set(repeatMode, forKey: "repeatMode") }
     func toggleShuffle() { shuffle.toggle(); UserDefaults.standard.set(shuffle, forKey: "shuffle") }
+    // 待放歌单一个图标按钮：循环 <-> 随机 点一下切换（顺序态先进入列表循环），与播放页同一组状态
+    func toggleQueueMode() {
+        if shuffle {
+            shuffle = false; repeatMode = 2
+        } else if repeatMode == 0 {
+            repeatMode = 2
+        } else {
+            shuffle = true; repeatMode = 0
+        }
+        UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
+        UserDefaults.standard.set(shuffle, forKey: "shuffle")
+    }
     func next() {
         guard !queue.isEmpty else { return }
         if shuffle, queue.count > 1 {
@@ -188,9 +285,11 @@ func hex(_ s:String)->Color{
     }
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
+                s.checkPlayerStopped(av)
+                guard s.playing else { return }
                 let t = av.currentTime().seconds
                 if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
                 if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
@@ -294,14 +393,40 @@ func hex(_ s:String)->Color{
         }
         lastSentLyric = currentLyric
         let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: progress, endDate: end, lyric: currentLyric, coverData: coverThumb)
+        scheduleLyricSync()
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
-        if let act = liveActivity {
-            Task { await act.update(ActivityContent(state: state, staleDate: nil)) }
-        } else {
+        guard let act = liveActivity else {
             liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            return
+        }
+        // 切歌/暂停/歌词变化都同步走到这里立即推送；更新串行合并，
+        // 只发最新状态，旧状态不许后到覆盖新歌（那是灵动岛延迟/串歌的来源之一）
+        pendingActivityState = state
+        guard activityUpdateTask == nil else { return }
+        activityUpdateTask = Task { [weak self] in
+            while let self = self, let latest = self.pendingActivityState {
+                self.pendingActivityState = nil
+                await act.update(ActivityContent(state: latest, staleDate: nil))
+            }
+            self?.activityUpdateTask = nil
+        }
+    }
+    // 歌词到下一句的时间点精确推送，不等 0.1 秒定时器轮询
+    private func scheduleLyricSync() {
+        lyricTask?.cancel(); lyricTask = nil
+        guard playing, duration > 0, !lyricLines.isEmpty else { return }
+        let now = av?.currentTime().seconds ?? (progress * duration)
+        guard now.isFinite, let next = lyricLines.first(where: { $0.time > now + 0.03 }) else { return }
+        let delay = max(0.03, next.time - now)
+        lyricTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self = self, self.playing else { return }
+            self.syncLiveActivity()
         }
     }
     func endLiveActivity() {
+        pendingActivityState = nil; activityUpdateTask?.cancel(); activityUpdateTask = nil
+        lyricTask?.cancel(); lyricTask = nil
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
         guard let act = liveActivity else { return }
         liveActivity = nil
@@ -660,7 +785,7 @@ struct CoverImage: View {
 }
 
 struct SongRow: View {
-    var song:Song; var p:Player; var showPlay:Bool = true; var action:()->Void
+    var song:Song; @ObservedObject var p:Player; var showPlay:Bool = true; var action:()->Void
     var isCurrent: Bool { p.song?.id == song.id }
     var body: some View {
         HStack{
@@ -747,7 +872,18 @@ struct QueueView: View {
                         else if i==p.index+1{ Text("下一首").font(.caption).foregroundStyle(.secondary) } }
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
             }.navigationTitle("待放歌单")
-            .toolbar{ Button("清空"){ if let cur = p.song{ p.queue = [cur]; p.index = 0 } else { p.queue = [] } } }
+            .toolbar{
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button{ p.toggleQueueMode() }label:{
+                        Image(systemName: p.shuffle ? "shuffle" : (p.repeatMode == 1 ? "repeat.1" : "repeat"))
+                            .foregroundStyle(p.shuffle || p.repeatMode != 0 ? Color.green : Color.secondary)
+                    }
+                    .accessibilityLabel(p.shuffle ? "随机播放，点按切循环" : "循环播放，点按切随机")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("清空"){ if let cur = p.song{ p.queue = [cur]; p.index = 0 } else { p.queue = [] } }
+                }
+            }
         }
     }
 }
