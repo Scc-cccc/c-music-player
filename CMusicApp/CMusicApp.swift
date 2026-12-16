@@ -7,6 +7,7 @@ import WebKit
 import CryptoKit
 import CoreImage.CIFilterBuiltins
 import WidgetKit
+import MediaToolbox
 
 struct Song: Identifiable, Codable, Hashable {
     var id: String; var title: String; var artist: String; var album: String
@@ -172,7 +173,7 @@ func hex(_ s:String)->Color{
     }
     static func limitLabel(_ mb: Int) -> String {
         if mb == 0 { return "不限" }
-        if mb >= 1024 { return "\(mb / 1024) GB" }
+        if mb >= 1024 { return "\(mb / 1024) GB（\(mb) MB）" }
         return "\(mb) MB"
     }
     // 超过上限就从最久没播的开始删，直到回到上限内；刚下好的那首不删（单首比上限还大则不缓存）
@@ -268,6 +269,166 @@ func hex(_ s:String)->Color{
     var sizeText: String { ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file) }
 }
 
+// 音效（均衡器）：10 段 peaking EQ，挂在每个 AVPlayerItem 的 audioMix 处理 tap 上。
+// 预设/开关改的是共享增益表，正在播的歌（包括 Crossfade 淡出层）立即生效，
+// 不用重建播放器，不碰缓存/解析/过渡。原声或关掉时 tap 直接透传。
+struct EQPreset: Identifiable {
+    let id: String
+    let label: String
+    let gains: [Float]
+}
+
+enum EQShared {
+    static let frequencies: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    static var bandCount: Int { frequencies.count }
+    // 增益表用裸指针：音频线程实时读，主线程写，不走 Swift 数组避免并发改写崩溃
+    static let gainsPtr: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 10)
+        p.initialize(repeating: 0, count: 10)
+        return p
+    }()
+    static let versionPtr: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        p.initialize(to: 0)
+        return p
+    }()
+    static let enabledPtr: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        p.initialize(to: 1)
+        return p
+    }()
+    static func update(gains: [Float], enabled: Bool) {
+        for i in 0..<10 { gainsPtr[i] = i < gains.count ? gains[i] : 0 }
+        enabledPtr.pointee = enabled ? 1 : 0
+        versionPtr.pointee &+= 1
+    }
+    static var isEnabled: Bool { enabledPtr.pointee != 0 }
+    static var version: Int32 { versionPtr.pointee }
+    static func gain(_ i: Int) -> Float { gainsPtr[i] }
+}
+
+final class EQTapContext {
+    var sampleRate: Double = 44100
+    var channels: Int = 2
+    var interleaved = true
+    var coeffs: [Float] = []
+    var state: [Float] = []
+    var version: Int32 = -1
+    var flat = true
+    var scale: Float = 1
+    func prepare(format: UnsafePointer<AudioStreamBasicDescription>) {
+        let f = format.pointee
+        sampleRate = f.mSampleRate > 0 ? f.mSampleRate : 44100
+        channels = max(1, Int(f.mChannelsPerFrame))
+        interleaved = (f.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) == 0
+        state = [Float](repeating: 0, count: channels * EQShared.bandCount * 4)
+        version = -1
+    }
+    // 增益变了才重算系数（RBJ peaking，Q = 1）；增强档位略降整体音量防破音
+    func refreshIfNeeded() {
+        let v = EQShared.version
+        guard v != version else { return }
+        version = v
+        coeffs = [Float](repeating: 0, count: EQShared.bandCount * 5)
+        var maxGain: Float = 0
+        flat = true
+        for band in 0..<EQShared.bandCount {
+            let g = EQShared.gain(band)
+            if g != 0 { flat = false }
+            if g > maxGain { maxGain = g }
+            let freq = EQShared.frequencies[band]
+            let a = pow(10.0, Double(g) / 40.0)
+            let w = 2.0 * Double.pi * freq / sampleRate
+            let alpha = sin(w) / 2.0
+            let cosw = cos(w)
+            let b0 = 1 + alpha * a
+            let b1 = -2 * cosw
+            let b2 = 1 - alpha * a
+            let a0 = 1 + alpha / a
+            let a1 = -2 * cosw
+            let a2 = 1 - alpha / a
+            coeffs[band * 5] = Float(b0 / a0)
+            coeffs[band * 5 + 1] = Float(b1 / a0)
+            coeffs[band * 5 + 2] = Float(b2 / a0)
+            coeffs[band * 5 + 3] = Float(a1 / a0)
+            coeffs[band * 5 + 4] = Float(a2 / a0)
+        }
+        scale = maxGain > 0 ? Float(pow(10.0, -Double(maxGain) / 20.0 * 0.5)) : 1
+    }
+    func filter(_ input: Float, channel: Int) -> Float {
+        var x = input * scale
+        for band in 0..<EQShared.bandCount {
+            let c = band * 5
+            let s = (channel * EQShared.bandCount + band) * 4
+            let y = coeffs[c] * x + coeffs[c + 1] * state[s] + coeffs[c + 2] * state[s + 1]
+                - coeffs[c + 3] * state[s + 2] - coeffs[c + 4] * state[s + 3]
+            state[s + 1] = state[s]
+            state[s] = x
+            state[s + 3] = state[s + 2]
+            state[s + 2] = y
+            x = y
+        }
+        return x
+    }
+    func process(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
+        guard frames > 0, EQShared.isEnabled else { return }
+        refreshIfNeeded()
+        guard !flat, state.count >= channels * EQShared.bandCount * 4 else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(bufferList)
+        if interleaved, abl.count == 1 {
+            let chs = max(1, Int(abl[0].mNumberChannels))
+            guard let data = abl[0].mData else { return }
+            let ptr = data.assumingMemoryBound(to: Float.self)
+            for frame in 0..<frames {
+                for ch in 0..<min(chs, channels) {
+                    let idx = frame * chs + ch
+                    ptr[idx] = filter(ptr[idx], channel: ch)
+                }
+            }
+        } else {
+            for ch in 0..<min(abl.count, channels) {
+                guard let data = abl[ch].mData else { continue }
+                let ptr = data.assumingMemoryBound(to: Float.self)
+                for frame in 0..<frames {
+                    ptr[frame] = filter(ptr[frame], channel: ch)
+                }
+            }
+        }
+    }
+    static func makeTap() -> MTAudioProcessingTap? {
+        let ctx = EQTapContext()
+        let opaque = Unmanaged.passRetained(ctx).toOpaque()
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: opaque,
+            init: { _, clientInfo, tapStorageOut in
+                tapStorageOut.pointee = clientInfo
+            },
+            finalize: { tap in
+                Unmanaged<EQTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+            },
+            prepare: { tap, _, processingFormat in
+                let c = Unmanaged<EQTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                c.prepare(format: processingFormat)
+            },
+            unprepare: { _ in },
+            process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+                let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
+                guard status == noErr else { return }
+                let c = Unmanaged<EQTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                c.process(frames: Int(numberFramesOut.pointee), bufferList: bufferListInOut)
+            }
+        )
+        var tap: Unmanaged<MTAudioProcessingTap>?
+        let status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        guard status == noErr, let tap = tap else {
+            Unmanaged<EQTapContext>.fromOpaque(opaque).release()
+            return nil
+        }
+        return tap.takeRetainedValue()
+    }
+}
+
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
     @Published var queue: [Song] = []
@@ -296,6 +457,19 @@ func hex(_ s:String)->Color{
     @Published var quality: String = UserDefaults.standard.string(forKey: "audioQuality") ?? "320k"
     // 桌面歌词小组件（主屏幕/锁屏 WidgetKit），默认开，设置里可关，状态保存
     @Published var desktopLyrics: Bool = UserDefaults.standard.object(forKey: "desktopLyrics") as? Bool ?? true
+    // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
+    @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
+    @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
+    static let eqPresets: [EQPreset] = [
+        EQPreset(id: "original", label: "原声", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        EQPreset(id: "pop", label: "流行", gains: [-1, 2, 4, 4, 1, -1, -1, 0, 2, 3]),
+        EQPreset(id: "rock", label: "摇滚", gains: [5, 4, 2, 0, -1, 0, 2, 3, 4, 5]),
+        EQPreset(id: "jazz", label: "爵士", gains: [4, 3, 1, 2, -1, -1, 0, 1, 3, 4]),
+        EQPreset(id: "classical", label: "古典", gains: [4, 3, 2, 0, -1, -1, 0, 2, 3, 4]),
+        EQPreset(id: "bass", label: "低音增强", gains: [7, 6, 5, 3, 1, 0, 0, 0, 0, 0]),
+        EQPreset(id: "vocal", label: "人声", gains: [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1]),
+        EQPreset(id: "electronic", label: "电子", gains: [6, 5, 2, 0, -1, 1, 0, 2, 4, 5]),
+    ]
     // 累计听歌时长（秒）：本地统计真出声的播放时间，账户页置顶显示
     @Published var totalListenSec: Double = UserDefaults.standard.double(forKey: "totalListenSec")
     private var lastTickAt: Date? = nil
@@ -354,6 +528,7 @@ func hex(_ s:String)->Color{
             UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
         }
         registerAudioObservers()
+        applyEQ()
     }
     // 音频会话统一入口：同时播放开 -> mixWithOthers，不打断其他应用；
     // 关 -> 独占。activate 为 false 时只设类别不激活（暂停时切换不抢音频）
@@ -387,6 +562,35 @@ func hex(_ s:String)->Color{
         // 已解析的链接是旧音质，清掉让下次播放按新音质重新解析（缓存也按音质分开存）；
         // 正在播的这首不打断，暂停后恢复仍走已加载的播放器同位置继续
         for i in queue.indices { queue[i].url = nil }
+    }
+    // 音效开关/预设：只改共享增益表，正在播的歌立即生效，不重建播放器
+    func setEQEnabled(_ on: Bool) {
+        eqEnabled = on
+        UserDefaults.standard.set(on, forKey: "eqEnabled")
+        applyEQ()
+    }
+    func setEQPreset(_ id: String) {
+        guard Self.eqPresets.contains(where: { $0.id == id }) else { return }
+        eqPreset = id
+        UserDefaults.standard.set(id, forKey: "eqPreset")
+        applyEQ()
+    }
+    private func applyEQ() {
+        let preset = Self.eqPresets.first(where: { $0.id == eqPreset }) ?? Self.eqPresets[0]
+        EQShared.update(gains: preset.gains, enabled: eqEnabled)
+    }
+    // 给播放项挂均衡器 tap（音轨加载完再挂；挂不上就原样播，不影响播放）
+    private func attachEQ(to item: AVPlayerItem) {
+        Task {
+            guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  let track = tracks.first,
+                  let tap = EQTapContext.makeTap() else { return }
+            let params = AVMutableAudioMixInputParameters(track: track)
+            params.audioTapProcessor = tap
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = [params]
+            item.audioMix = mix
+        }
     }
     func setDesktopLyrics(_ on: Bool) {
         desktopLyrics = on
@@ -946,7 +1150,9 @@ func hex(_ s:String)->Color{
         guard let u = URL(string: url) else { playing = false; msg = "播放链接不对"; return }
         if av == nil || loadedURL != url || av?.currentItem?.status == .failed {
             if av !== outgoing { av?.pause() }
-            av = AVPlayer(playerItem: AVPlayerItem(url: u))
+            let item = AVPlayerItem(url: u)
+            av = AVPlayer(playerItem: item)
+            attachEQ(to: item)
             loadedURL = url; loadedSongId = song?.id ?? ""; playerDidPlay = false
             if let player = av { observePlayer(player) }
         }
@@ -2809,6 +3015,15 @@ struct SettingsView: View {
                         }
                     }
                     Text("按所选音质解析播放链接，所选音质拿不到时自动降级到能播的音质。正在播的歌不打断，下一首起生效；缓存按音质分开存。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("音效", isOn: Binding(get: { p.eqEnabled }, set: { p.setEQEnabled($0) }))
+                    Picker("音效预设", selection: Binding(get: { p.eqPreset }, set: { p.setEQPreset($0) })) {
+                        ForEach(Player.eqPresets, id: \.id) { preset in
+                            Text(preset.label).tag(preset.id)
+                        }
+                    }
+                    .disabled(!p.eqEnabled)
+                    Text("均衡器预设（原声/流行/摇滚/爵士/古典/低音增强/人声/电子），切换立即生效，正在播的歌不用重播。原声为平直不调整；增强档位会自动略降整体音量防破音。关掉音效就是原声。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("桌面歌词", isOn: Binding(get: { p.desktopLyrics }, set: { p.setDesktopLyrics($0) }))
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
