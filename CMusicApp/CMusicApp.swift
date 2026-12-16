@@ -130,10 +130,10 @@ struct ContentView: View {
             VStack(spacing:14){
                 HStack{ Spacer()
                     VStack(spacing:12){
-                        iconBtn("person"){sheet=.account}
-                        iconBtn("magnifyingglass"){sheet=.search}
-                        iconBtn("opticaldisc"){sheet=.library}
-                        iconBtn("gearshape"){sheet=.settings}
+                        iconBtn("person"){sheet = .account}
+                        iconBtn("magnifyingglass"){sheet = .search}
+                        iconBtn("opticaldisc"){sheet = .library}
+                        iconBtn("gearshape"){sheet = .settings}
                     }
                 }.padding(.horizontal,18)
                 Vinyl(song:p.song,playing:p.playing)
@@ -159,7 +159,7 @@ struct ContentView: View {
                         Button{p.next()}label:{Image(systemName:"forward.fill").font(.title).foregroundStyle(.white)}.buttonStyle(SpringButton())
                     }
                     Spacer()
-                    Button{sheet=.queue}label:{Image(systemName:"list.bullet").font(.title3).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                    Button{sheet = .queue}label:{Image(systemName:"list.bullet").font(.title3).foregroundStyle(.white)}.buttonStyle(SpringButton())
                 }.padding(.horizontal,30).padding(.bottom,18)
             }
         }
@@ -218,8 +218,8 @@ struct LibraryView: View {
         NavigationStack{
             VStack{
                 HStack(spacing:14){
-                    Button{sheet=.playlists}label:{card("我的歌单","music.note.list")}
-                    Button{sheet=.favorites}label:{card("我的收藏","heart.fill")}
+                    Button{sheet = .playlists}label:{card("我的歌单","music.note.list")}
+                    Button{sheet = .favorites}label:{card("我的收藏","heart.fill")}
                 }.padding(.horizontal)
                 Picker("",selection:$tab){ Text("专辑墙").tag(0); Text("歌手").tag(1); Text("曲目").tag(2) }
                     .pickerStyle(.segmented).padding(.horizontal)
