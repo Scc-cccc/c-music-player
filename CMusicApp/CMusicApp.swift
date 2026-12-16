@@ -8,6 +8,8 @@ import CryptoKit
 import CoreImage.CIFilterBuiltins
 import WidgetKit
 import MediaToolbox
+import PhotosUI
+import UniformTypeIdentifiers
 
 struct Song: Identifiable, Codable, Hashable {
     var id: String; var title: String; var artist: String; var album: String
@@ -460,6 +462,10 @@ final class EQTapContext {
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
+    // 自定义背景：default = 封面取色，image / video = 相册选的图片/视频（文件存 App 支持目录，
+    // 模式和文件名存本地，重启保留；设置里可恢复默认）
+    @Published var bgMode: String = UserDefaults.standard.string(forKey: "bgMode") ?? "default"
+    @Published var bgFileName: String = UserDefaults.standard.string(forKey: "bgFileName") ?? ""
     static let eqPresets: [EQPreset] = [
         EQPreset(id: "original", label: "原声", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         EQPreset(id: "pop", label: "流行", gains: [-1, 2, 4, 4, 1, -1, -1, 0, 2, 3]),
@@ -529,6 +535,12 @@ final class EQTapContext {
         }
         registerAudioObservers()
         applyEQ()
+        // 自定义背景文件丢了（被系统清理等）就回默认，不留坏状态
+        if bgMode != "default", bgURL == nil {
+            bgMode = "default"; bgFileName = ""
+            UserDefaults.standard.set(bgMode, forKey: "bgMode")
+            UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
+        }
     }
     // 音频会话统一入口：同时播放开 -> mixWithOthers，不打断其他应用；
     // 关 -> 独占。activate 为 false 时只设类别不激活（暂停时切换不抢音频）
@@ -597,6 +609,71 @@ final class EQTapContext {
         UserDefaults.standard.set(on, forKey: "desktopLyrics")
         lastWidgetKey = ""
         writeWidgetSnapshot(force: true)
+    }
+    static var bgDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("CustomBackground", isDirectory: true)
+    }
+    var bgURL: URL? {
+        guard bgMode != "default", !bgFileName.isEmpty else { return nil }
+        let u = Self.bgDir.appendingPathComponent(bgFileName)
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+    // 装上新背景文件（图片/视频共用）：写到支持目录、删旧文件、存模式，重启保留
+    private func installBackground(data: Data?, fileURL: URL?, ext: String, mode: String) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: Self.bgDir, withIntermediateDirectories: true)
+            let name = "bg-\(Int(Date().timeIntervalSince1970)).\(ext)"
+            let dest = Self.bgDir.appendingPathComponent(name)
+            if let data = data {
+                try data.write(to: dest, options: .atomic)
+            } else if let fileURL = fileURL {
+                try FileManager.default.copyItem(at: fileURL, to: dest)
+            } else {
+                return false
+            }
+            let old = bgFileName
+            bgMode = mode; bgFileName = name
+            UserDefaults.standard.set(bgMode, forKey: "bgMode")
+            UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
+            if !old.isEmpty, old != name {
+                try? FileManager.default.removeItem(at: Self.bgDir.appendingPathComponent(old))
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+    func setCustomBackgroundImage(data: Data) -> Bool {
+        // 压到最长边 1800 的 JPEG 存，不占太多空间；解不了图就原样存
+        var out = data
+        if let img = UIImage(data: data) {
+            let maxSide = max(img.size.width, img.size.height)
+            if maxSide > 1800 {
+                let scale = 1800 / maxSide
+                let size = CGSize(width: img.size.width * scale, height: img.size.height * scale)
+                let scaled = UIGraphicsImageRenderer(size: size).image { _ in
+                    img.draw(in: CGRect(origin: .zero, size: size))
+                }
+                out = scaled.jpegData(compressionQuality: 0.85) ?? data
+            } else {
+                out = img.jpegData(compressionQuality: 0.85) ?? data
+            }
+        }
+        return installBackground(data: out, fileURL: nil, ext: "jpg", mode: "image")
+    }
+    func setCustomBackgroundVideo(fileURL: URL) -> Bool {
+        let ext = fileURL.pathExtension.isEmpty ? "mov" : fileURL.pathExtension.lowercased()
+        return installBackground(data: nil, fileURL: fileURL, ext: ext, mode: "video")
+    }
+    func clearCustomBackground() {
+        if !bgFileName.isEmpty {
+            try? FileManager.default.removeItem(at: Self.bgDir.appendingPathComponent(bgFileName))
+        }
+        bgMode = "default"; bgFileName = ""
+        UserDefaults.standard.set(bgMode, forKey: "bgMode")
+        UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
     }
     static func listenTimeText(_ sec: Double) -> String {
         let total = Int(sec)
@@ -1619,6 +1696,207 @@ struct Vinyl: View {
     }
 }
 
+
+// 波浪形进度条：每首歌按歌 id 生成固定波形（同首歌每次一样），已播部分白色高亮、
+// 未播半透明；点按或拖动跳转，拖动时先预览位置、松手才真正 seek
+struct WaveProgress: View {
+    var progress: Double
+    var seedText: String
+    var onScrub: (Double, Bool) -> Void
+    @State private var dragging = false
+    private var heights: [CGFloat] {
+        var seed: UInt64 = 1469598103934665603
+        for b in seedText.utf8 {
+            seed ^= UInt64(b)
+            seed &*= 1099511628211
+        }
+        var raw: [CGFloat] = []
+        for i in 0..<56 {
+            var h = seed ^ (UInt64(i + 1) &* 0x9E3779B97F4A7C15)
+            h ^= h >> 33
+            h &*= 0xFF51AFD7ED558CCD
+            h ^= h >> 33
+            raw.append(CGFloat(h % 1000) / 1000)
+        }
+        // 相邻平滑，波形看起来连贯不毛躁
+        return raw.enumerated().map { i, v in
+            let prev = i > 0 ? raw[i - 1] : v
+            let next = i < raw.count - 1 ? raw[i + 1] : v
+            let avg = (prev + v * 2 + next) / 4
+            return 6 + avg * 26
+        }
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let bars = heights
+            let spacing: CGFloat = 3
+            let barW = max(2, (w - spacing * CGFloat(bars.count - 1)) / CGFloat(bars.count))
+            HStack(alignment: .center, spacing: spacing) {
+                ForEach(Array(bars.enumerated()), id: \.offset) { i, h in
+                    let frac = Double(i) / Double(max(1, bars.count - 1))
+                    Capsule()
+                        .fill(Color.white.opacity(frac <= progress ? 0.95 : 0.28))
+                        .frame(width: barW, height: dragging && abs(frac - progress) < 0.02 ? h + 6 : h)
+                }
+            }
+            .frame(width: w, height: geo.size.height, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    dragging = true
+                    onScrub(min(1, max(0, Double(v.location.x / max(1, w)))), false)
+                }
+                .onEnded { v in
+                    dragging = false
+                    Haptics.tap()
+                    onScrub(min(1, max(0, Double(v.location.x / max(1, w)))), true)
+                })
+        }
+        .frame(height: 38)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(Int(progress * 100))%")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: onScrub(min(1, progress + 0.05), true)
+            case .decrement: onScrub(max(0, progress - 0.05), true)
+            @unknown default: break
+            }
+        }
+    }
+}
+
+// 自定义背景（图片/视频）：铺满全屏 + 暗色渐变罩，保证白字歌词看得清；
+// 图片只在换背景时读一次盘，不跟着播放进度反复读
+struct CustomBackgroundView: View {
+    @ObservedObject var p: Player
+    @State private var image: UIImage?
+    var body: some View {
+        ZStack {
+            Color.black
+            if p.bgMode == "video", let url = p.bgURL {
+                VideoBGView(url: url)
+            } else if let image = image {
+                Image(uiImage: image).resizable().scaledToFill()
+            }
+            LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.18), .black.opacity(0.42)],
+                           startPoint: .top, endPoint: .bottom)
+        }
+        .ignoresSafeArea()
+        .task(id: p.bgFileName) {
+            if p.bgMode == "image", let url = p.bgURL {
+                image = UIImage(contentsOfFile: url.path)
+            } else {
+                image = nil
+            }
+        }
+    }
+}
+
+final class VideoBGUIView: UIView {
+    var playerLayer: AVPlayerLayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            if let playerLayer = playerLayer {
+                layer.addSublayer(playerLayer)
+                playerLayer.frame = bounds
+            }
+        }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer?.frame = bounds
+    }
+}
+
+// 视频背景：静音循环播放，不抢音频（isMuted + 音量 0）；进后台暂停、回前台继续
+struct VideoBGView: UIViewRepresentable {
+    var url: URL
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> VideoBGUIView {
+        let view = VideoBGUIView()
+        view.backgroundColor = .black
+        context.coordinator.attach(to: view, url: url)
+        return view
+    }
+    func updateUIView(_ uiView: VideoBGUIView, context: Context) {
+        context.coordinator.update(url: url)
+    }
+    static func dismantleUIView(_ uiView: VideoBGUIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+    final class Coordinator {
+        private var player: AVPlayer?
+        private var currentURL: URL?
+        private var observers: [NSObjectProtocol] = []
+        func attach(to view: VideoBGUIView, url: URL) {
+            currentURL = url
+            let item = AVPlayerItem(url: url)
+            let pl = AVPlayer(playerItem: item)
+            pl.isMuted = true
+            pl.volume = 0
+            pl.actionAtItemEnd = .none
+            pl.preventsDisplaySleepDuringVideoPlayback = false
+            player = pl
+            let layer = AVPlayerLayer(player: pl)
+            layer.videoGravity = .resizeAspectFill
+            view.playerLayer = layer
+            observe(item: item)
+            pl.play()
+        }
+        func update(url: URL) {
+            if url != currentURL {
+                currentURL = url
+                removeObservers()
+                let item = AVPlayerItem(url: url)
+                player?.replaceCurrentItem(with: item)
+                observe(item: item)
+            }
+            if player?.rate == 0 { player?.play() }
+        }
+        private func observe(item: AVPlayerItem) {
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                self?.player?.seek(to: .zero)
+                self?.player?.play()
+            })
+            observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.player?.play()
+            })
+            observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.player?.pause()
+            })
+        }
+        private func removeObservers() {
+            for o in observers { NotificationCenter.default.removeObserver(o) }
+            observers = []
+        }
+        func stop() {
+            removeObservers()
+            player?.pause()
+            player = nil
+            currentURL = nil
+        }
+    }
+}
+
+// 相册选视频：先拷到临时文件再交给 Player 存进支持目录
+struct PickedMovie: Transferable {
+    var url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cmusic-bg-\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return PickedMovie(url: dest)
+        }
+    }
+}
+
 enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,favorites
     var id:Int{hashValue} }
 
@@ -1628,11 +1906,17 @@ struct ContentView: View {
     @State private var sheet:Sheet?
     // 歌词放大模式：点歌名进入，歌词放大占主要区域、黑胶缩小上移；下滑恢复
     @State private var lyricZoom = false
+    // 波浪进度条拖动预览位置（松手才 seek，时间标签跟着预览走）
+    @State private var scrubProgress: Double? = nil
     var body: some View {
         ZStack{
             let cur = p.song ?? emptySong
             let bgColors = p.coverColors.isEmpty ? cur.colors : p.coverColors
-            MeshBG(colors:bgColors)
+            if p.bgMode != "default", p.bgURL != nil {
+                CustomBackgroundView(p: p)
+            } else {
+                MeshBG(colors:bgColors)
+            }
             VStack(spacing:10){
                 Spacer().frame(height: lyricZoom ? 2 : 26)
                 Vinyl(song:cur,playing:p.playing,colors:bgColors)
@@ -1665,8 +1949,15 @@ struct ContentView: View {
                         }
                     }
                 VStack(spacing:8){
-                    Slider(value:Binding(get:{p.progress},set:{p.seek($0)}),in:0...1).tint(.white)
-                    HStack{ Text(fmt(p.progress*p.duration)).frame(width:46,alignment:.leading); Spacer(); Text(fmt(p.duration)).frame(width:46,alignment:.trailing) }
+                    WaveProgress(progress: scrubProgress ?? p.progress, seedText: cur.id) { frac, ended in
+                        if ended {
+                            scrubProgress = nil
+                            p.seek(frac)
+                        } else {
+                            scrubProgress = frac
+                        }
+                    }
+                    HStack{ Text(fmt((scrubProgress ?? p.progress) * p.duration)).frame(width:46,alignment:.leading); Spacer(); Text(fmt(p.duration)).frame(width:46,alignment:.trailing) }
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                     HStack{
                         Button{ p.cycleRepeat() }label:{
@@ -2969,6 +3260,11 @@ struct SettingsView: View {
     @ObservedObject var cache = SongCache.shared
     @State private var link=""; @State private var msg=""; @State private var busy=false
     @State private var editing: EditSource?
+    @State private var photoItem: PhotosPickerItem?
+    @State private var videoItem: PhotosPickerItem?
+    @State private var bgBusy = false
+    @State private var bgMsg = ""
+    @State private var bgThumb: UIImage?
     var body: some View {
         NavigationStack{
             Form{
@@ -3029,6 +3325,31 @@ struct SettingsView: View {
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Section("自定义背景"){
+                    HStack{
+                        Text("当前背景"); Spacer()
+                        Text(p.bgMode == "image" ? "自定义图片" : (p.bgMode == "video" ? "自定义视频" : "默认（封面取色）"))
+                            .foregroundStyle(.secondary)
+                    }
+                    if p.bgMode == "image", let bgThumb = bgThumb {
+                        Image(uiImage: bgThumb).resizable().scaledToFill()
+                            .frame(height: 120).clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    PhotosPicker(selection: $photoItem, matching: .images) {
+                        Label(bgBusy ? "处理中…" : "从相册选择图片", systemImage: "photo")
+                    }.disabled(bgBusy)
+                    PhotosPicker(selection: $videoItem, matching: .videos) {
+                        Label(bgBusy ? "处理中…" : "从相册选择视频", systemImage: "video")
+                    }.disabled(bgBusy)
+                    Button("恢复默认背景（封面取色）"){
+                        Haptics.tap()
+                        p.clearCustomBackground()
+                        bgMsg = "已恢复默认背景"
+                    }.disabled(p.bgMode == "default" || bgBusy)
+                    if !bgMsg.isEmpty{ Text(bgMsg).font(.caption).foregroundStyle(.secondary) }
+                    Text("选图片或视频铺满主页背景，视频静音循环播放。选择会保存，重启保留；恢复默认后回到随封面变色的背景。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("歌曲缓存"){
                     Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
                     Picker("缓存上限", selection: Binding(get: { cache.limitMB }, set: { cache.setLimitMB($0) })) {
@@ -3047,6 +3368,44 @@ struct SettingsView: View {
                 }
             }.navigationTitle("设置")
             .onAppear{ cache.refreshStats() }
+            .task(id: p.bgFileName) {
+                if p.bgMode == "image", let url = p.bgURL {
+                    bgThumb = UIImage(contentsOfFile: url.path)
+                } else {
+                    bgThumb = nil
+                }
+            }
+            .onChange(of: photoItem) { _, item in
+                guard let item = item else { return }
+                Task {
+                    bgBusy = true; defer { bgBusy = false; photoItem = nil }
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       p.setCustomBackgroundImage(data: data) {
+                        Haptics.tap()
+                        bgMsg = "已设为自定义图片背景"
+                    } else {
+                        bgMsg = "图片读取失败，换一张试试"
+                    }
+                }
+            }
+            .onChange(of: videoItem) { _, item in
+                guard let item = item else { return }
+                Task {
+                    bgBusy = true; defer { bgBusy = false; videoItem = nil }
+                    if let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                        let ok = p.setCustomBackgroundVideo(fileURL: movie.url)
+                        try? FileManager.default.removeItem(at: movie.url)
+                        if ok {
+                            Haptics.tap()
+                            bgMsg = "已设为自定义视频背景（静音循环）"
+                        } else {
+                            bgMsg = "视频保存失败，换一个试试"
+                        }
+                    } else {
+                        bgMsg = "视频读取失败，换一个试试"
+                    }
+                }
+            }
             .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
         }
     }
