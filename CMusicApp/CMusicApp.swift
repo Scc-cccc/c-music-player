@@ -58,6 +58,7 @@ func hex(_ s:String)->Color{
     @Published var shuffle: Bool = UserDefaults.standard.bool(forKey: "shuffle")
     private var av: AVPlayer?
     private var loadedURL = ""
+    private var pendingSeek: Double? = nil
     private var timer: Timer?
     private var liveActivity: Activity<CMusicActivityAttributes>?
     static func loadFavSongs() -> [Song] {
@@ -86,7 +87,7 @@ func hex(_ s:String)->Color{
         } else {
             queue.append(s); index = queue.count - 1
         }
-        progress = 0; loadedURL = ""; av?.pause(); av = nil
+        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
     }
@@ -122,6 +123,11 @@ func hex(_ s:String)->Color{
             av = AVPlayer(playerItem: AVPlayerItem(url: u))
             loadedURL = url
         }
+        if let target = pendingSeek {
+            pendingSeek = nil
+            if duration > 0 { progress = min(1, target / duration) }
+            av?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         av?.play(); playing = true; startTimer(); syncLiveActivity()
     }
     func pause() { av?.pause(); playing = false; timer?.invalidate(); syncLiveActivity() }
@@ -129,6 +135,23 @@ func hex(_ s:String)->Color{
         progress = min(1, max(0, p))
         if duration > 0, let av = av {
             av.seek(to: CMTime(seconds: progress * duration, preferredTimescale: 600))
+        }
+        syncLiveActivity()
+    }
+    // 点歌词跳到该句时间并播放；链接还没解析出来时先记下，加载完在 start 里跳
+    func seekToLyric(_ line: LyricLine) { seekToTime(line.time) }
+    func seekToTime(_ t: Double) {
+        guard song != nil else { return }
+        let target = max(0, t)
+        if duration > 0 { progress = min(1, target / duration) }
+        if let av = av {
+            av.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in self?.syncLiveActivity() }
+            }
+            av.play(); playing = true; startTimer()
+        } else {
+            pendingSeek = target
+            playing = true; play()
         }
         syncLiveActivity()
     }
@@ -159,7 +182,7 @@ func hex(_ s:String)->Color{
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
-        progress = 0; loadedURL = ""; av?.pause(); av = nil
+        progress = 0; loadedURL = ""; pendingSeek = nil; av?.pause(); av = nil
         refreshCoverColors(); refreshLyrics(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
     }
@@ -563,25 +586,58 @@ enum LyricsAPI {
 
 struct LyricsView: View {
     @ObservedObject var p: Player
+    @State private var manualUntil = Date.distantPast
     var body: some View {
         let now = p.progress * p.duration
         let lines = p.lyricLines
-        let cur = lines.lastIndex(where: { $0.time <= now }) ?? 0
-        VStack(alignment: .leading, spacing: 8) {
+        let cur = lines.lastIndex(where: { $0.time <= now }) ?? -1
+        Group {
             if lines.isEmpty {
                 Text(p.song == nil ? "" : (p.lyricMsg.isEmpty ? "暂无歌词" : p.lyricMsg))
                     .font(.system(size: 19, weight: .bold)).foregroundStyle(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                ForEach(lines.filter { abs($0.id - cur) <= 2 }) { line in
-                    Text(line.text)
-                        .font(.system(size: line.id == cur ? 24 : 19, weight: .bold))
-                        .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
-                        .blur(radius: line.id == cur ? 0 : 1.2)
-                        .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
-                        .scaleEffect(line.id == cur ? 1.03 : 1, anchor: .leading)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(lines) { line in
+                                Button { p.seekToLyric(line) } label: {
+                                    Text(line.text)
+                                        .font(.system(size: line.id == cur ? 24 : 19, weight: .bold))
+                                        .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
+                                        .blur(radius: line.id == cur ? 0 : 0.8)
+                                        .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.vertical, 2)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id(line.id)
+                            }
+                        }
+                        .padding(.vertical, 56)
+                    }
+                    .frame(height: 156)
+                    .mask(LinearGradient(colors: [.clear, .black, .black, .clear],
+                                         startPoint: .top, endPoint: .bottom))
+                    .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
+                        manualUntil = Date().addingTimeInterval(4)
+                    })
+                    .onAppear { proxy.scrollTo(max(cur, 0), anchor: .center) }
+                    .onChange(of: cur) { _, new in
+                        guard new >= 0, Date() > manualUntil else { return }
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
+                            proxy.scrollTo(new, anchor: .center)
+                        }
+                    }
+                    .onChange(of: lines.count) { _, _ in
+                        proxy.scrollTo(max(cur, 0), anchor: .center)
+                    }
                 }
             }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24)
         .animation(.spring(response: 0.45, dampingFraction: 0.7), value: cur)
     }
 }
@@ -740,12 +796,15 @@ let platforms:[Platform]=[
         guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
-    func req(_ urlStr: String, referer: String = "", cookie: String = "") async -> (Data, [String: String], String) {
+    func req(_ urlStr: String, referer: String = "", cookie: String = "", method: String = "GET",
+             body: String = "", ua: String = "", headers: [String: String] = [:]) async -> (Data, [String: String], String) {
         guard let url = URL(string: urlStr) else { return (Data(), [:], "") }
-        var r = URLRequest(url: url); r.timeoutInterval = 15
-        r.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
+        var r = URLRequest(url: url); r.timeoutInterval = 15; r.httpMethod = method
+        if !body.isEmpty { r.httpBody = Data(body.utf8) }
+        r.setValue(ua.isEmpty ? PlatformAPI.desktopUA : ua, forHTTPHeaderField: "User-Agent")
         if !referer.isEmpty { r.setValue(referer, forHTTPHeaderField: "Referer") }
         if !cookie.isEmpty { r.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false; cfg.httpCookieAcceptPolicy = .never
         guard let (data, resp) = try? await URLSession(configuration: cfg).data(for: r),
@@ -771,11 +830,16 @@ let platforms:[Platform]=[
         switch platform.name {
         case "网易云": await wyQR()
         case "QQ音乐": await qqQR()
-        case "酷狗":
-            status = "酷狗扫码接口需客户端签名，暂未接通。用下面 PC 网页登录。"
-        default:
-            status = "汽水扫码接口暂未接通。用下面 PC 网页登录（抖音账号）。"
+        case "酷狗": await kgQR()
+        default: await sodaQR()
         }
+    }
+    // base64 二维码图（可能带 data: 前缀）
+    func qrImageFromBase64(_ raw: String) -> UIImage? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let i = s.range(of: "base64,") { s = String(s[i.upperBound...]) }
+        guard !s.isEmpty, let d = Data(base64Encoded: s) else { return nil }
+        return UIImage(data: d)
     }
     // 网易云：login/qrcode/unikey -> 轮询 client/login，803 成功带 MUSIC_U
     func wyQR() async {
@@ -845,6 +909,172 @@ let platforms:[Platform]=[
                 return
             }
             status = "等待扫码"
+        }
+        status = "二维码过期，点刷新二维码"
+    }
+    // 汽水：api.qishui.com passport 二维码（get_qrcode 取码，check_qrconnect 轮询，
+    // 成功下发 sessionid 等 cookie）。实测取码+等待状态通；扫码后若触发短信验证（MFA）
+    // 本版不走验证流程，如实提示用 PC 网页登录。
+    func sodaQR() async {
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.1.0 Chrome/136.0.7103.59 Electron/36.4.0-rs.22.release.main.1 TTElectron/36.4.0-rs.22.release.main.1 Safari/537.36"
+        var deviceId = UserDefaults.standard.string(forKey: "soda_device_id") ?? ""
+        if deviceId.isEmpty {
+            deviceId = String(Int(Date().timeIntervalSince1970 * 1000))
+            UserDefaults.standard.set(deviceId, forKey: "soda_device_id")
+        }
+        let installId = String((Int(deviceId) ?? 0) + 1)
+        let trace = String(format: "%08x", UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970 * 1000)))
+        let base: [(String, String)] = [("passport_jssdk_version", "2.4.13"), ("passport_jssdk_type", "normal"),
+            ("is_from_ttaccountsdk", "1"), ("aid", "386088"), ("language", "zh"),
+            ("account_sdk_source", "web"), ("p_js_v", "2.4.13"), ("p_js_t", "pro"),
+            ("p_zt", "3.3.5"), ("p_ver", "1.0.29"), ("request_host", "app%3A%2F%2Fresources"),
+            ("p_bd", "1.0.0.41"), ("biz_trace_id", trace), ("is_new_login", "1"),
+            ("is_from_iesaccountsaas", "1"), ("device_id", deviceId), ("install_id", installId),
+            ("did", deviceId), ("iid", installId), ("device_platform", "PC"), ("version_code", "3.3.0")]
+        func enc(_ pairs: [(String, String)]) -> String {
+            pairs.map { "\($0.0)=\(PlatformAPI.q($0.1))" }.joined(separator: "&")
+        }
+        let createURL = "https://api.qishui.com/passport/web/get_qrcode/?" + enc(base + [("next", "https://api.qishui.com"),
+            ("need_logo", "false"), ("need_short_url", "false"), ("is_frontier", "true")])
+        let (data, _, cookie0) = await req(createURL, ua: ua, headers: ["Accept": "application/json, text/javascript"])
+        let obj = json(data)
+        let d = obj["data"] as? [String: Any] ?? [:]
+        let token = PlatformAPI.str(d["token"])
+        guard !token.isEmpty else {
+            status = "二维码获取失败（\(PlatformAPI.str(obj["message"]))），点刷新二维码或用 PC 网页登录"
+            return
+        }
+        qrImage = qrImageFromBase64(PlatformAPI.str(d["qrcode"]))
+            ?? makeQR(PlatformAPI.str(d["qrcode_index_url"]).isEmpty
+                ? "https://bff-pc.qishui.com/light/invoke/scan_login?token=\(token)&os=Windows&computer_name=C%20Music"
+                : PlatformAPI.str(d["qrcode_index_url"]))
+        status = "等待扫码"
+        var cookies = PlatformAPI.dict(cookie0)
+        let checkURL = "https://api.qishui.com/passport/web/check_qrconnect/?" + enc(base)
+        let form = enc([("need_logo", "false"), ("need_short_url", "false"), ("is_frontier", "true"),
+                        ("token", token), ("is_new_login", "1"), ("next", "https://api.qishui.com")])
+        let headers = ["Accept": "application/json, text/javascript",
+                       "Content-Type": "application/x-www-form-urlencoded",
+                       "bd-ticket-guard-version": "2", "bd-ticket-guard-iteration-version": "2",
+                       "bd-ticket-guard-ree-public-key": "BAnIxKL96Jby5x+Um9i7HZ2c8O6lfZJRxm6yk73Mqcr06l2qIw2iqu2Mtm3U/6OI98usukA9dqxUlsctVWK9rKA=",
+                       "bd-ticket-guard-server-cert-sn": "0"]
+        for _ in 0..<100 {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let cookieStr = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            let (cd, _, cc) = await req(checkURL, cookie: cookieStr, method: "POST", body: form, ua: ua, headers: headers)
+            for (k, v) in PlatformAPI.dict(cc) { cookies[k] = v }
+            if cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil
+                || cookies["sid_tt"] != nil || cookies["sid_guard"] != nil {
+                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                return
+            }
+            let co = json(cd)
+            let cdata = co["data"] as? [String: Any] ?? [:]
+            let errCode = PlatformAPI.int(cdata["error_code"])
+            if errCode == 7 {
+                status = "接口冷却中，稍等…"
+                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                continue
+            }
+            if PlatformAPI.str(cdata["account_flow"]) == "verify" || errCode == 2046 {
+                status = "已扫码，但汽水要求短信验证，本版走不了。用下面 PC 网页登录完成。"
+                return
+            }
+            switch PlatformAPI.str(cdata["status"]) {
+            case "scanned": status = "已扫码，请在手机上确认登录"
+            case "confirmed": status = "已扫码确认，等待登录结果"
+            case "expired": status = "二维码过期，点刷新二维码"; return
+            case "error", "failed":
+                let msg = PlatformAPI.str(cdata["description"]).isEmpty ? PlatformAPI.str(co["message"]) : PlatformAPI.str(cdata["description"])
+                status = "扫码登录失败：\(msg)（code=\(errCode)），刷新重试或用 PC 网页登录"
+                return
+            default:
+                if errCode != 0 {
+                    status = "扫码登录失败（code=\(errCode)），刷新重试或用 PC 网页登录"
+                    return
+                }
+                if status != "已扫码，请在手机上确认登录" { status = "等待扫码" }
+            }
+        }
+        status = "二维码过期，点刷新二维码"
+    }
+    // 酷狗：login-user.kugou.com v2/qrcode 取码，get_userinfo_qrcode 轮询，
+    // Lite 客户端签名（md5）。实测取码+等待状态通；成功拿 token+userid 存 cookie。
+    // 设备注册（dfid）未做，歌单走 token 时 dfid 用 "-"，不通再补。
+    func kgMid(_ guid: String) -> String {
+        // mid = md5(guid) 的大整数十进制串
+        var digits: [Int] = [0]
+        for byte in Insecure.MD5.hash(data: Data(guid.utf8)) {
+            var carry = Int(byte)
+            for i in digits.indices {
+                let v = digits[i] * 256 + carry
+                digits[i] = v % 10
+                carry = v / 10
+            }
+            while carry > 0 { digits.append(carry % 10); carry /= 10 }
+        }
+        return digits.reversed().map(String.init).joined()
+    }
+    func kgQR() async {
+        let guid = UUID().uuidString.lowercased()
+        let mid = kgMid(guid)
+        let chars = Array("1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        func randStr(_ n: Int) -> String { String((0..<n).map { _ in chars[Int.random(in: 0..<chars.count)] }) }
+        let device: [String: String] = ["KUGOU_API_GUID": guid, "KUGOU_API_MID": mid,
+                                        "KUGOU_API_MAC": randStr(12), "KUGOU_API_DEV": randStr(16)]
+        let cookieStr = device.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        func kgGet(_ path: String, _ params: [String: String]) async -> [String: Any] {
+            let ts = String(Int(Date().timeIntervalSince1970))
+            var p: [String: String] = ["dfid": "-", "mid": mid, "uuid": "-", "appid": "3116",
+                                       "clientver": "11440", "clienttime": ts]
+            for (k, v) in params { p[k] = v }
+            let pairs = p.keys.sorted().map { "\($0)=\(p[$0] ?? "")" }.joined()
+            let key = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+            p["signature"] = PlatformAPI.md5(key + pairs + key)
+            let qs = p.keys.sorted().map { "\(PlatformAPI.q($0))=\(PlatformAPI.q(p[$0] ?? ""))" }.joined(separator: "&")
+            let (data, _, _) = await req("https://login-user.kugou.com\(path)?\(qs)", cookie: cookieStr,
+                ua: "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi",
+                headers: ["dfid": "-", "clienttime": ts, "mid": mid, "kg-rc": "1",
+                          "kg-thash": "5d816a0", "kg-rec": "1", "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F"])
+            return json(data)
+        }
+        let created = await kgGet("/v2/qrcode", ["appid": "1001", "type": "1", "plat": "4",
+            "qrcode_txt": "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&", "srcappid": "2919"])
+        let cdata = created["data"] as? [String: Any] ?? [:]
+        let key = PlatformAPI.str(cdata["qrcode"])
+        guard !key.isEmpty else {
+            status = "二维码获取失败（error_code=\(PlatformAPI.int(created["error_code"]))），点刷新二维码或用 PC 网页登录"
+            return
+        }
+        qrImage = qrImageFromBase64(PlatformAPI.str(cdata["qrcode_img"]))
+            ?? makeQR("https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=\(PlatformAPI.q(key))")
+        status = "等待扫码"
+        for _ in 0..<150 {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let obj = await kgGet("/v2/get_userinfo_qrcode",
+                                  ["plat": "4", "appid": "3116", "srcappid": "2919", "qrcode": key])
+            let d = obj["data"] as? [String: Any] ?? [:]
+            switch PlatformAPI.int(d["status"]) {
+            case 4:
+                let token = PlatformAPI.str(d["token"])
+                let userid = PlatformAPI.str(d["userid"])
+                guard !token.isEmpty, !userid.isEmpty, userid != "0" else {
+                    status = "扫码成功但没拿到 token，刷新重试或用 PC 网页登录"
+                    return
+                }
+                var all = device
+                all["token"] = token; all["userid"] = userid
+                saveLogin(all.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                return
+            case 2, 3: status = "已扫码，请在手机上确认登录"
+            case -1, 5, 6: status = "二维码过期，点刷新二维码"; return
+            case 0, 1: if status != "已扫码，请在手机上确认登录" { status = "等待扫码" }
+            default:
+                status = "扫码状态异常（status=\(PlatformAPI.int(d["status"]))），刷新重试或用 PC 网页登录"
+                return
+            }
         }
         status = "二维码过期，点刷新二维码"
     }
@@ -928,7 +1158,7 @@ struct AccountView: View {
                             } else {
                                 VStack(spacing: 10) {
                                     Image(systemName: "qrcode").font(.system(size: 54)).foregroundStyle(.gray)
-                                    Text("暂无二维码").foregroundStyle(.gray)
+                                    Text("二维码加载中…").foregroundStyle(.gray)
                                 }
                             }
                         }
