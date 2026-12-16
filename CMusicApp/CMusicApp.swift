@@ -37,6 +37,19 @@ func hex(_ s:String)->Color{
     return Color(red:Double((v>>16)&255)/255,green:Double((v>>8)&255)/255,blue:Double(v&255)/255)
 }
 
+// 按钮触感：主要按钮点按震动。80ms 内去重，避免按压+动作重复震
+@MainActor enum Haptics {
+    private static var last = Date.distantPast
+    static func tap(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        let now = Date()
+        guard now.timeIntervalSince(last) > 0.08 else { return }
+        last = now
+        let g = UIImpactFeedbackGenerator(style: style)
+        g.prepare()
+        g.impactOccurred()
+    }
+}
+
 
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
@@ -67,6 +80,9 @@ func hex(_ s:String)->Color{
     private var wasPlayingBeforeInterruption = false
     private var lastPlayAt = Date.distantPast
     private var lyricTask: Task<Void, Never>?
+    // 刚进 App 还没选歌：点播放随机播一首；选过歌（或随机播过）后关闭，之后没歌只提示
+    private var launchRandomAvailable = true
+    private var randomLoading = false
     private var pendingActivityState: CMusicActivityAttributes.ContentState?
     private var activityUpdateTask: Task<Void, Never>?
     init() { registerAudioObservers() }
@@ -145,7 +161,70 @@ func hex(_ s:String)->Color{
         if let d = av?.currentItem?.duration.seconds, d.isFinite, d > 0 { return d }
         return song?.durationSec ?? 0
     }
-    func toggle() { playing ? pause() : play() }
+    func toggle() {
+        if playing { pause(); return }
+        if song == nil, launchRandomAvailable { randomPlayOnLaunch(); return }
+        play()
+    }
+    // 刚进 App 未选歌点播放：从本地收藏 + 已登录平台歌单里随机抽一首播，
+    // 整张歌单进待放（切歌/循环/随机照常）。没有可用歌曲如实提示，不造假
+    private func randomPlayOnLaunch() {
+        guard !randomLoading else { return }
+        randomLoading = true
+        msg = "随机选歌中…"
+        Task {
+            defer { randomLoading = false }
+            // 候选：收藏算一张，四个平台只查有 cookie 的（已登录），并发拉歌单列表
+            var candidates: [(name: String, playlist: PlaylistInfo?)] = []
+            if !favSongs.isEmpty { candidates.append((name: "我的收藏", playlist: nil)) }
+            var errors: [String] = []
+            let logged = platforms.map { $0.name }.filter { !PlatformAPI.cookie($0).isEmpty }
+            let fetched = await withTaskGroup(of: (String, [PlaylistInfo], String).self) { group in
+                for name in logged {
+                    group.addTask {
+                        do { return (name, try await PlatformAPI.playlists(name), "") }
+                        catch { return (name, [], (error as? APIError)?.msg ?? error.localizedDescription) }
+                    }
+                }
+                var out: [(String, [PlaylistInfo], String)] = []
+                for await r in group { out.append(r) }
+                return out
+            }
+            for (name, list, err) in fetched {
+                if list.isEmpty, !err.isEmpty { errors.append("\(name)：\(err)") }
+                for pl in list where pl.count != 0 { candidates.append((name: name, playlist: pl)) }
+            }
+            guard song == nil, launchRandomAvailable else { return }
+            if candidates.isEmpty {
+                playing = false
+                msg = errors.isEmpty
+                    ? "还没有可用歌曲：先登录平台或收藏歌曲，再点播放随机播"
+                    : "随机选歌失败：\(errors[0])"
+                return
+            }
+            // 随机顺序逐个试，最多试 6 张，某张拉不到/为空就换下一张
+            for cand in candidates.shuffled().prefix(6) {
+                let tracks: [Song]
+                if let pl = cand.playlist {
+                    do { tracks = try await PlatformAPI.tracks(pl) }
+                    catch {
+                        errors.append("\(cand.name)：\((error as? APIError)?.msg ?? error.localizedDescription)")
+                        continue
+                    }
+                } else {
+                    tracks = favSongs
+                }
+                guard song == nil, launchRandomAvailable else { return }
+                if let pick = tracks.randomElement() {
+                    msg = ""
+                    playSong(pick, all: tracks)
+                    return
+                }
+            }
+            playing = false
+            msg = errors.isEmpty ? "歌单里没有可播的歌曲，先去歌单选一首" : "随机选歌失败：\(errors[0])"
+        }
+    }
     func skipNext() { playing = true; next() }
     func skipPrev() { playing = true; prev() }
     var currentLyric: String {
@@ -153,6 +232,7 @@ func hex(_ s:String)->Color{
         return lyricLines.last(where: { $0.time <= now })?.text ?? ""
     }
     func playSong(_ s: Song, all: [Song]? = nil) {
+        launchRandomAvailable = false
         if let all = all, !all.isEmpty {
             queue = all
             index = all.firstIndex(where: { $0.id == s.id }) ?? 0
@@ -455,6 +535,9 @@ struct SpringButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.scaleEffect(configuration.isPressed ? 0.88 : 1)
             .animation(.spring(response:0.3,dampingFraction:0.45),value:configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { Haptics.tap() }
+            }
     }
 }
 
@@ -747,7 +830,7 @@ struct LyricsView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(lines) { line in
-                                Button { p.seekToLyric(line) } label: {
+                                Button { Haptics.tap(); p.seekToLyric(line) } label: {
                                     Text(line.text)
                                         .font(.system(size: line.id == cur ? 24 : 19, weight: .bold))
                                         .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
@@ -813,6 +896,7 @@ struct SongRow: View {
             CoverImage(img: song.img, colors: song.colors, size: 48)
             if showPlay {
                 Button {
+                    Haptics.tap()
                     if isCurrent { p.toggle() } else { action() }
                 } label: {
                     Image(systemName: isCurrent && p.playing ? "pause.circle.fill" : "play.circle.fill")
@@ -823,7 +907,7 @@ struct SongRow: View {
             }
             VStack(alignment:.leading){ Text(song.title).font(.headline); Text("\(song.artist) · \(song.platform)").font(.caption).foregroundStyle(.secondary) }
             Spacer()
-            Button{p.toggleFav(song)}label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}.buttonStyle(.borderless)
+            Button{ Haptics.tap(); p.toggleFav(song) }label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}.buttonStyle(.borderless)
         }.contentShape(Rectangle()).onTapGesture{action()}
     }
 }
@@ -835,8 +919,8 @@ struct LibraryView: View {
         NavigationStack{
             VStack{
                 HStack(spacing:14){
-                    Button{sheet = .playlists}label:{card("我的歌单","music.note.list")}
-                    Button{sheet = .favorites}label:{card("我的收藏","heart.fill")}
+                    Button{ Haptics.tap(); sheet = .playlists }label:{card("我的歌单","music.note.list")}
+                    Button{ Haptics.tap(); sheet = .favorites }label:{card("我的收藏","heart.fill")}
                 }.padding(.horizontal)
                 Picker("",selection:$tab){ Text("专辑墙").tag(0); Text("歌手").tag(1); Text("曲目").tag(2) }
                     .pickerStyle(.segmented).padding(.horizontal)
@@ -854,6 +938,7 @@ struct LibraryView: View {
                             }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 18))
                             .overlay(alignment: .bottomTrailing) {
                                 Button {
+                                    Haptics.tap()
                                     if p.song?.id == s.id { p.toggle() } else { p.playSong(s) }
                                 } label: {
                                     Image(systemName: p.song?.id == s.id && p.playing ? "pause.circle.fill" : "play.circle.fill")
@@ -863,7 +948,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain).padding(8)
                             }
                                 Text(s.album).font(.headline); Text(s.artist).font(.caption).foregroundStyle(.secondary)
-                            }.onTapGesture{ p.playSong(s) }
+                            }.onTapGesture{ Haptics.tap(); p.playSong(s) }
                         } }.padding() }
                 } else if tab==1{
                     List(Array(Set(p.queue.map(\.artist))),id:\.self){ a in
@@ -895,14 +980,14 @@ struct QueueView: View {
             }.navigationTitle("待放歌单")
             .toolbar{
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button{ p.toggleQueueMode() }label:{
+                    Button{ Haptics.tap(); p.toggleQueueMode() }label:{
                         Image(systemName: p.shuffle ? "shuffle" : (p.repeatMode == 1 ? "repeat.1" : "repeat"))
                             .foregroundStyle(p.shuffle || p.repeatMode != 0 ? Color.green : Color.secondary)
                     }
                     .accessibilityLabel(p.shuffle ? "随机播放，点按切循环" : "循环播放，点按切随机")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空"){ if let cur = p.song{ p.queue = [cur]; p.index = 0 } else { p.queue = [] } }
+                    Button("清空"){ Haptics.tap(); if let cur = p.song{ p.queue = [cur]; p.index = 0 } else { p.queue = [] } }
                 }
             }
         }
@@ -1372,7 +1457,7 @@ struct AccountView: View {
                             }
                         }
                         Text(qr.status).foregroundStyle(qr.done ? .green : .gray)
-                        Button("刷新二维码") { qr.start(platform) }.foregroundStyle(.red)
+                        Button("刷新二维码") { Haptics.tap(); qr.start(platform) }.foregroundStyle(.red)
                     } else {
                         VStack(spacing: 14) {
                             TextField("手机号", text: $phone).keyboardType(.phonePad)
@@ -1383,10 +1468,12 @@ struct AccountView: View {
                                     .padding().background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
                                     .foregroundStyle(.white)
                                 Button("发送验证码") {
+                                    Haptics.tap()
                                     Task { smsMsg = await qr.sendSMS(phone: phone) }
                                 }.foregroundStyle(.red)
                             }
                             Button("登录") {
+                                Haptics.tap()
                                 Task {
                                     smsMsg = await qr.loginSMS(phone: phone, code: code)
                                     refresh += 1
@@ -1395,12 +1482,12 @@ struct AccountView: View {
                             if !smsMsg.isEmpty { Text(smsMsg).font(.caption).foregroundStyle(.gray) }
                         }.padding(.horizontal, 20)
                     }
-                    Button("PC 网页登录（兜底）") { webPlatform = platform }
+                    Button("PC 网页登录（兜底）") { Haptics.tap(); webPlatform = platform }
                         .foregroundStyle(.gray)
                     if isLoggedIn(platform) {
-                        Button("退出\(selected)登录") { logout(platform) }.foregroundStyle(.red)
+                        Button("退出\(selected)登录") { Haptics.tap(); logout(platform) }.foregroundStyle(.red)
                     }
-                    Button("取消") { qr.stop(); dismiss() }.foregroundStyle(.gray)
+                    Button("取消") { Haptics.tap(); qr.stop(); dismiss() }.foregroundStyle(.gray)
                         .padding(.bottom, 30)
                 }
             }
@@ -2232,6 +2319,7 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                                 }
                             }
                             Button {
+                                Haptics.tap()
                                 Task {
                                     if let tracks = try? await PlatformAPI.tracks(pl), let first = tracks.first {
                                         p.playSong(first, all: tracks)
@@ -2246,7 +2334,7 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                     }
                 }
             }.navigationTitle("我的歌单")
-            .toolbar { Button("刷新") { Task { await load() } } }
+            .toolbar { Button("刷新") { Haptics.tap(); Task { await load() } } }
             .task { await load() }
         }
     }
