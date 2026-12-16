@@ -459,6 +459,10 @@ final class EQTapContext {
     @Published var quality: String = UserDefaults.standard.string(forKey: "audioQuality") ?? "320k"
     // 桌面歌词小组件（主屏幕/锁屏 WidgetKit），默认开，设置里可关，状态保存
     @Published var desktopLyrics: Bool = UserDefaults.standard.object(forKey: "desktopLyrics") as? Bool ?? true
+    // 悬浮歌词（灵动岛/锁屏实时活动）：iOS 不允许第三方 App 在其他 App 上方
+    // 真悬浮窗，退出 App 后歌词只能显示在灵动岛和锁屏。默认开，设置里可关；
+    // 关掉后灵动岛/锁屏只显示歌名歌手和控制按钮，不显示歌词
+    @Published var floatingLyrics: Bool = UserDefaults.standard.object(forKey: "floatingLyrics") as? Bool ?? true
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
@@ -609,6 +613,13 @@ final class EQTapContext {
         UserDefaults.standard.set(on, forKey: "desktopLyrics")
         lastWidgetKey = ""
         writeWidgetSnapshot(force: true)
+    }
+    // 悬浮歌词开关：切换立即同步灵动岛/锁屏（关掉马上清歌词，开了马上恢复当前句）
+    func setFloatingLyrics(_ on: Bool) {
+        floatingLyrics = on
+        UserDefaults.standard.set(on, forKey: "floatingLyrics")
+        if !on { lyricTask?.cancel(); lyricTask = nil }
+        syncLiveActivity()
     }
     static var bgDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -1507,8 +1518,11 @@ final class EQTapContext {
             let remain = max(0, duration - now)
             if remain > 0 { end = Date().addingTimeInterval(remain) }
         }
-        let lyric = lyricOverride ?? currentLyric
-        lastSentLyric = lyric
+        // 悬浮歌词关掉时灵动岛/锁屏不发歌词（只留歌名歌手和控制按钮）；
+        // lastSentLyric 仍记真实当前句，免得定时器每换一句就白同步一次
+        let rawLyric = lyricOverride ?? currentLyric
+        lastSentLyric = rawLyric
+        let lyric = floatingLyrics ? rawLyric : ""
         let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb)
         scheduleLyricSync(after: scheduleAfter)
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
@@ -1533,7 +1547,7 @@ final class EQTapContext {
     // after 是已预发的那句时间，调度时跳过它，避免重复发同一句
     private func scheduleLyricSync(after: Double = 0) {
         lyricTask?.cancel(); lyricTask = nil
-        guard playing, duration > 0, !lyricLines.isEmpty else { return }
+        guard floatingLyrics, playing, duration > 0, !lyricLines.isEmpty else { return }
         let now = playhead
         guard now.isFinite,
               let next = lyricLines.first(where: { $0.time > max(now, after) + 0.03 }) else { return }
@@ -3323,6 +3337,9 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("桌面歌词", isOn: Binding(get: { p.desktopLyrics }, set: { p.setDesktopLyrics($0) }))
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("悬浮歌词（灵动岛/锁屏）", isOn: Binding(get: { p.floatingLyrics }, set: { p.setFloatingLyrics($0) }))
+                    Text("退出 App 后在灵动岛和锁屏显示实时歌词（长按灵动岛展开看当前句）。iOS 不允许第三方 App 在其他 App 上方悬浮窗，灵动岛/锁屏就是系统给的悬浮位置。关掉后灵动岛/锁屏只显示歌名歌手和播放按钮。需要在系统设置里允许 C Music 的实时活动。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("自定义背景"){
