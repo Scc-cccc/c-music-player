@@ -5,6 +5,7 @@ import AVFoundation
 import JavaScriptCore
 import WebKit
 import CryptoKit
+import CoreImage.CIFilterBuiltins
 
 struct Song: Identifiable, Codable, Hashable {
     var id: String; var title: String; var artist: String; var album: String
@@ -17,7 +18,7 @@ struct Song: Identifiable, Codable, Hashable {
     var durationSec: Double = 0
 }
 
-let emptySong = Song(id: "empty", title: "还没有选歌", artist: "去歌单或搜索选一首", album: "", colors: ["312E81", "7C3AED", "0EA5E9"], lyrics: ["从「我的歌单」或搜索里点一首歌"], platform: "")
+let emptySong = Song(id: "empty", title: "还没有选歌", artist: "去歌单或搜索选一首", album: "", colors: ["312E81", "7C3AED", "0EA5E9"], lyrics: [], platform: "")
 
 func hex(_ s:String)->Color{
     var v:UInt64=0; Scanner(string:s).scanHexInt64(&v)
@@ -33,6 +34,8 @@ func hex(_ s:String)->Color{
     @Published var progress: Double = 0
     @Published var msg = ""
     @Published var coverColors: [String] = []
+    @Published var lyricLines: [LyricLine] = []
+    @Published var lyricMsg = ""
     private var colorCache: [String: [String]] = [:]
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
@@ -62,7 +65,7 @@ func hex(_ s:String)->Color{
             queue.append(s); index = queue.count - 1
         }
         progress = 0; loadedURL = ""; av?.pause(); av = nil
-        refreshCoverColors()
+        refreshCoverColors(); refreshLyrics()
         playing = true; play()
     }
     func play() {
@@ -112,7 +115,7 @@ func hex(_ s:String)->Color{
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
     private func restart() {
         progress = 0; loadedURL = ""; av?.pause(); av = nil
-        refreshCoverColors()
+        refreshCoverColors(); refreshLyrics(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
     }
     private func startTimer() {
@@ -125,6 +128,17 @@ func hex(_ s:String)->Color{
                 if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0,
                    t >= item.duration.seconds - 0.3 { s.next() }
             }
+        }
+    }
+    func refreshLyrics() {
+        guard let cur = song else { lyricLines = []; lyricMsg = ""; return }
+        lyricLines = []; lyricMsg = "歌词加载中…"
+        let targetId = cur.id
+        Task {
+            let lines = await LyricsAPI.fetch(cur)
+            guard self.song?.id == targetId else { return }
+            self.lyricLines = lines
+            self.lyricMsg = lines.isEmpty ? "暂无歌词" : ""
         }
     }
     func refreshCoverColors() {
@@ -231,38 +245,95 @@ struct MeshBG: View {
 }
 
 struct Vinyl: View {
-    var song:Song; var playing:Bool; var colors:[String] = []
-    var labelColors:[String]{ colors.isEmpty ? song.colors : colors }
-    @State private var angle:Double=0
-    var d:CGFloat{ min(UIScreen.main.bounds.width*0.68,272) }
+    var song: Song; var playing: Bool; var colors: [String] = []
+    var labelColors: [String] { colors.isEmpty ? song.colors : colors }
+    @State private var angle: Double = 0
+    var d: CGFloat { min(UIScreen.main.bounds.width * 0.68, 272) }
     var body: some View {
-        ZStack{
-            Circle().fill(Color.black.opacity(0.92)).frame(width:d,height:d)
-                .shadow(color:hex(labelColors.first ?? "7C3AED").opacity(0.65),radius:playing ? 36:12,y:16)
-            ForEach(0..<7,id:\.self){i in Circle().stroke(Color.white.opacity(0.08),lineWidth:1).frame(width:d*CGFloat(0.93-Double(i)*0.075),height:d*CGFloat(0.93-Double(i)*0.075))}
-            ZStack{
-                Circle().fill(LinearGradient(colors:labelColors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing))
+        ZStack {
+            disc
+                .rotationEffect(.degrees(angle))
+                .scaleEffect(playing ? 1 : 0.85)
+                .animation(.spring(response: 0.55, dampingFraction: 0.55), value: playing)
+                .onChange(of: playing) { _, p in
+                    if p { withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) { angle += 360 } }
+                }
+            tonearm
+        }
+        .frame(width: d, height: d)
+    }
+    var disc: some View {
+        ZStack {
+            // 盘体：深黑径向渐变，中心略亮边缘沉下去
+            Circle().fill(RadialGradient(colors: [Color(white: 0.16), Color(white: 0.05), Color.black],
+                                         center: .center, startRadius: 0, endRadius: d * 0.5))
+                .shadow(color: hex(labelColors.first ?? "7C3AED").opacity(0.55), radius: playing ? 34 : 12, y: 16)
+                .shadow(color: .black.opacity(0.45), radius: 10, y: 6)
+            // 细密纹路
+            ForEach(0..<30, id: \.self) { i in
+                Circle().stroke(Color.white.opacity(i % 5 == 0 ? 0.10 : 0.045), lineWidth: 0.7)
+                    .frame(width: d * CGFloat(0.96 - Double(i) * 0.017), height: d * CGFloat(0.96 - Double(i) * 0.017))
+            }
+            // 曲目分隔亮带
+            ForEach([0.88, 0.74, 0.62], id: \.self) { r in
+                Circle().stroke(Color.white.opacity(0.13), lineWidth: 2.2)
+                    .frame(width: d * r, height: d * r)
+            }
+            // 光泽反射：两道对角扇形高光随盘转
+            Circle().fill(AngularGradient(colors: [.clear, .white.opacity(0.20), .clear, .clear,
+                                                   .white.opacity(0.13), .clear, .clear],
+                                          center: .center))
+                .frame(width: d, height: d)
+                .mask(Circle().frame(width: d, height: d))
+            // 边缘高光
+            Circle().stroke(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.08),
+                                                    .black.opacity(0.6), .white.opacity(0.35)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.6)
+                .frame(width: d - 1.6, height: d - 1.6)
+            // 中间封面（圆形裁切）+ 金属压环
+            ZStack {
+                Circle().fill(LinearGradient(colors: labelColors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
                 if !song.img.isEmpty, let url = URL(string: song.img) {
                     AsyncImage(url: url) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
                     }
                 }
-            }.frame(width:d*0.41,height:d*0.41).clipShape(Circle())
-            Circle().fill(Color.white).frame(width:14,height:14)
+            }.frame(width: d * 0.42, height: d * 0.42).clipShape(Circle())
+            Circle().stroke(LinearGradient(colors: [.white.opacity(0.7), .gray.opacity(0.3), .white.opacity(0.5)],
+                                           startPoint: .top, endPoint: .bottom), lineWidth: 2)
+                .frame(width: d * 0.42, height: d * 0.42)
+            // 中轴
+            Circle().fill(RadialGradient(colors: [.white, Color(white: 0.55)], center: .topLeading, startRadius: 0, endRadius: 9))
+                .frame(width: 13, height: 13)
+                .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.8))
+        }.frame(width: d, height: d)
+    }
+    var tonearm: some View {
+        ZStack(alignment: .topTrailing) {
+            // 唱臂杆（金属渐变）+ 唱头
+            VStack(spacing: 0) {
+                Capsule().fill(LinearGradient(colors: [Color(white: 0.92), Color(white: 0.45), Color(white: 0.85)],
+                                              startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 5, height: d * 0.40)
+                    .shadow(color: .black.opacity(0.4), radius: 3, x: 2, y: 3)
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(LinearGradient(colors: [Color(white: 0.35), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 13, height: 22)
+                    .offset(x: -3, y: -2)
+            }
+            .rotationEffect(.degrees(playing ? 26 : 10), anchor: .top)
+            .offset(x: -d * 0.06, y: -d * 0.10)
+            .animation(.spring(response: 0.6, dampingFraction: 0.7), value: playing)
+            // 臂座转轴
+            Circle().fill(RadialGradient(colors: [Color(white: 0.95), Color(white: 0.5), Color(white: 0.25)],
+                                         center: .topLeading, startRadius: 0, endRadius: 20))
+                .frame(width: 30, height: 30)
+                .overlay(Circle().stroke(Color.white.opacity(0.5), lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 5, y: 3)
+                .offset(x: 6, y: -d * 0.13)
         }
-        .rotationEffect(.degrees(angle))
-        .scaleEffect(playing ? 1 : 0.85)
-        .animation(.spring(response:0.55,dampingFraction:0.55),value:playing)
-        .onChange(of:playing){ _,p in
-            if p { withAnimation(.linear(duration:14).repeatForever(autoreverses:false)){ angle+=360 } }
-            else { withAnimation(.easeOut(duration:0.4)){ angle=angle } }
-        }
-        .overlay(alignment:.topTrailing){
-            Capsule().fill(Color.white.opacity(0.85)).frame(width:4,height:d*0.42)
-                .rotationEffect(.degrees(playing ? 24 : 8),anchor:.top)
-                .offset(x:-14,y:-20)
-                .animation(.spring(response:0.6,dampingFraction:0.7),value:playing)
-        }
+        .frame(width: d, height: d, alignment: .topTrailing)
+        .allowsHitTesting(false)
     }
 }
 
@@ -286,7 +357,7 @@ struct ContentView: View {
                     HStack(spacing:7){ ForEach(bgColors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
                         Text("封面取色").font(.caption).foregroundStyle(.white.opacity(0.6)) }
                 }
-                LyricsView(song:cur,progress:p.progress)
+                LyricsView(p:p)
                 if !p.msg.isEmpty{ Text(p.msg).font(.caption).foregroundStyle(.white.opacity(0.85)).padding(.horizontal,24).multilineTextAlignment(.center) }
                 VStack(spacing:8){
                     Slider(value:Binding(get:{p.progress},set:{p.seek($0)}),in:0...1).tint(.white)
@@ -334,19 +405,93 @@ struct ContentView: View {
     }
 }
 
-struct LyricsView: View {
-    var song:Song; var progress:Double
-    var body: some View {
-        let cur=min(song.lyrics.count-1,Int(progress*Double(song.lyrics.count)))
-        VStack(alignment:.leading,spacing:8){
-            ForEach(Array(song.lyrics.enumerated()),id:\.offset){ i,line in
-                Text(line).font(.system(size:i==cur ? 24:19,weight:.bold))
-                    .foregroundStyle(.white.opacity(i==cur ? 1:0.45))
-                    .blur(radius:i==cur ? 0:1.2)
-                    .shadow(color:i==cur ? .white.opacity(0.6):.clear,radius:8)
+struct LyricLine: Identifiable { var id: Int; var time: Double; var text: String }
+
+enum LyricsAPI {
+    static func parseLRC(_ text: String) -> [LyricLine] {
+        var out: [LyricLine] = []
+        for raw in text.components(separatedBy: "\n") {
+            var rest = raw
+            var times: [Double] = []
+            while rest.hasPrefix("[") {
+                guard let close = rest.firstIndex(of: "]") else { break }
+                let tag = String(rest[rest.index(after: rest.startIndex)..<close])
+                let parts = tag.split(separator: ":").map(String.init)
+                if parts.count == 2, let m = Double(parts[0]), let sec = Double(parts[1]) {
+                    times.append(m * 60 + sec)
+                }
+                rest = String(rest[rest.index(after: close)...])
             }
-        }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,24)
-        .animation(.spring(response:0.45,dampingFraction:0.7),value:cur)
+            let line = rest.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || times.isEmpty { continue }
+            for t in times { out.append(LyricLine(id: out.count, time: t, text: line)) }
+        }
+        return out.sorted { $0.time < $1.time }.enumerated().map { LyricLine(id: $0.offset, time: $0.element.time, text: $0.element.text) }
+    }
+    static func fetch(_ song: Song) async -> [LyricLine] {
+        let cookie = PlatformAPI.cookie(song.platform)
+        do {
+            switch song.source {
+            case "wy":
+                let obj = try await PlatformAPI.http("https://music.163.com/api/song/lyric?id=\(song.rawId)&lv=1&kv=1&tv=-1",
+                                                     cookie: cookie, referer: "https://music.163.com/")
+                let lrc = PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"])
+                return parseLRC(lrc)
+            case "tx":
+                let obj = try await PlatformAPI.http("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(song.rawId)&format=json&nobase64=1&g_tk=5381",
+                                                     cookie: cookie, referer: "https://y.qq.com/")
+                return parseLRC(PlatformAPI.str(obj["lyric"]))
+            case "kg":
+                let kw = PlatformAPI.q("\(song.artist) - \(song.title)")
+                let ms = Int(song.durationSec * 1000)
+                let url = "https://m.kugou.com/app/i/krc.php?cmd=100&keyword=\(kw)&hash=\(song.hash)&timelength=\(ms)"
+                guard let u = URL(string: url) else { return [] }
+                var req = URLRequest(url: u); req.timeoutInterval = 12
+                let (data, _) = try await URLSession.shared.data(for: req)
+                return parseLRC(String(data: data, encoding: .utf8) ?? "")
+            case "qs":
+                let obj = try await PlatformAPI.sodaHTTP("https://api.qishui.com/luna/pc/track/lyric?\(PlatformAPI.sodaParams())&track_id=\(PlatformAPI.q(song.rawId))", cookie)
+                var text = PlatformAPI.str(obj["lyric"])
+                if text.isEmpty { text = PlatformAPI.str((obj["lyric_info"] as? [String: Any])?["lyric"]) }
+                if text.isEmpty {
+                    let sentences = PlatformAPI.dicts(obj["sentences"])
+                    return sentences.enumerated().compactMap { i, d in
+                        let t = PlatformAPI.str(d["text"] ?? d["sentence"])
+                        if t.isEmpty { return nil }
+                        let start = Double(PlatformAPI.int(d["start_time"] ?? d["startTime"]))
+                        return LyricLine(id: i, time: start > 10000 ? start / 1000 : start, text: t)
+                    }
+                }
+                return parseLRC(text)
+            default:
+                return []
+            }
+        } catch { return [] }
+    }
+}
+
+struct LyricsView: View {
+    @ObservedObject var p: Player
+    var body: some View {
+        let now = p.progress * p.duration
+        let lines = p.lyricLines
+        let cur = lines.lastIndex(where: { $0.time <= now }) ?? 0
+        VStack(alignment: .leading, spacing: 8) {
+            if lines.isEmpty {
+                Text(p.song == nil ? "" : (p.lyricMsg.isEmpty ? "暂无歌词" : p.lyricMsg))
+                    .font(.system(size: 19, weight: .bold)).foregroundStyle(.white.opacity(0.5))
+            } else {
+                ForEach(lines.filter { abs($0.id - cur) <= 2 }) { line in
+                    Text(line.text)
+                        .font(.system(size: line.id == cur ? 24 : 19, weight: .bold))
+                        .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
+                        .blur(radius: line.id == cur ? 0 : 1.2)
+                        .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
+                        .scaleEffect(line.id == cur ? 1.03 : 1, anchor: .leading)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24)
+        .animation(.spring(response: 0.45, dampingFraction: 0.7), value: cur)
     }
 }
 
@@ -473,38 +618,268 @@ let platforms:[Platform]=[
     Platform(name:"汽水",url:"https://www.douyin.com/",domain:"douyin.com",loginCookies:["sessionid","sessionid_ss","sid_tt"],hint:"汽水用抖音账号，PC 版抖音页面右上角登录"),
 ]
 
-struct AccountView: View {
-    @State private var loginPlatform:Platform?
-    @State private var refresh=0
-    var body: some View {
-        NavigationStack{
-            List(platforms){ pf in
-                HStack{
-                    VStack(alignment:.leading,spacing:3){
-                        Text(pf.name)
-                        Text(isLoggedIn(pf) ? "已登录（cookie 已存本地）" : "未登录")
-                            .font(.caption).foregroundStyle(isLoggedIn(pf) ? .green : .secondary)
-                    }
-                    Spacer()
-                    if isLoggedIn(pf){
-                        Button("退出"){ logout(pf) }.foregroundStyle(.red)
-                    }
-                    Button(isLoggedIn(pf) ? "重新登录" : "登录"){ loginPlatform=pf }
-                }
-            }.navigationTitle("账号")
-            .id(refresh)
-            .sheet(item:$loginPlatform,onDismiss:{refresh+=1}){ pf in WebLoginView(platform:pf) }
+// MARK: - 扫码登录（官方二维码接口轮询；接不通的平台如实提示 + PC 网页登录兜底）
+@MainActor final class QRLoginModel: ObservableObject {
+    @Published var qrImage: UIImage?
+    @Published var status = "二维码加载中…"
+    @Published var done = false
+    var platform: Platform
+    private var pollTask: Task<Void, Never>?
+    init(_ pf: Platform) { platform = pf }
+    func stop() { pollTask?.cancel(); pollTask = nil }
+    func start(_ pf: Platform) {
+        stop(); platform = pf; qrImage = nil; done = false; status = "二维码加载中…"
+        pollTask = Task { await run() }
+    }
+    func makeQR(_ text: String) -> UIImage? {
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(text.utf8); f.correctionLevel = "M"
+        guard let out = f.outputImage else { return nil }
+        let scaled = out.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+    func req(_ urlStr: String, referer: String = "", cookie: String = "") async -> (Data, [String: String], String) {
+        guard let url = URL(string: urlStr) else { return (Data(), [:], "") }
+        var r = URLRequest(url: url); r.timeoutInterval = 15
+        r.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
+        if !referer.isEmpty { r.setValue(referer, forHTTPHeaderField: "Referer") }
+        if !cookie.isEmpty { r.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false; cfg.httpCookieAcceptPolicy = .never
+        guard let (data, resp) = try? await URLSession(configuration: cfg).data(for: r),
+              let http = resp as? HTTPURLResponse else { return (Data(), [:], "") }
+        var headers: [String: String] = [:]
+        for (k, v) in http.allHeaderFields { headers["\(k)"] = "\(v)" }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        let cookieStr = cookies.filter { !$0.value.isEmpty }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        return (data, headers, cookieStr)
+    }
+    func json(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+    func saveLogin(_ cookie: String) {
+        let old = PlatformAPI.cookie(platform.name)
+        var merged = PlatformAPI.dict(old)
+        for (k, v) in PlatformAPI.dict(cookie) { merged[k] = v }
+        UserDefaults.standard.set(merged.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forKey: "cookie_\(platform.name)")
+        UserDefaults.standard.set(true, forKey: "login_\(platform.name)")
+        status = "登录成功"; done = true
+    }
+    func run() async {
+        switch platform.name {
+        case "网易云": await wyQR()
+        case "QQ音乐": await qqQR()
+        case "酷狗":
+            status = "酷狗扫码接口需客户端签名，暂未接通。用下面 PC 网页登录。"
+        default:
+            status = "汽水扫码接口暂未接通。用下面 PC 网页登录（抖音账号）。"
         }
     }
-    func isLoggedIn(_ pf:Platform)->Bool{ UserDefaults.standard.bool(forKey:"login_\(pf.name)") }
-    func logout(_ pf:Platform){
-        UserDefaults.standard.removeObject(forKey:"login_\(pf.name)")
-        UserDefaults.standard.removeObject(forKey:"cookie_\(pf.name)")
-        let store=WKWebsiteDataStore.default().httpCookieStore
-        store.getAllCookies{ cookies in
-            for c in cookies where c.domain.contains(pf.domain){ store.delete(c) }
+    // 网易云：login/qrcode/unikey -> 轮询 client/login，803 成功带 MUSIC_U
+    func wyQR() async {
+        let (data, _, _) = await req("https://music.163.com/api/login/qrcode/unikey?type=1", referer: "https://music.163.com/")
+        let unikey = PlatformAPI.str(json(data)["unikey"])
+        guard !unikey.isEmpty else { status = "二维码获取失败，点刷新二维码重试"; return }
+        qrImage = makeQR("https://music.163.com/login?codekey=\(unikey)")
+        status = "等待扫码"
+        for _ in 0..<60 {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let (d, _, cookie) = await req("https://music.163.com/api/login/qrcode/client/login?type=1&key=\(unikey)&csrf_token=", referer: "https://music.163.com/")
+            switch PlatformAPI.int(json(d)["code"]) {
+            case 803:
+                if cookie.contains("MUSIC_U") { saveLogin(cookie); return }
+                status = "扫码成功但没拿到 cookie，刷新重试"; return
+            case 802: status = "已扫码，在手机上确认登录"
+            case 800: status = "二维码过期，点刷新二维码"; return
+            default: status = "等待扫码"
+            }
         }
-        refresh+=1
+        status = "二维码过期，点刷新二维码"
+    }
+    // QQ：ptlogin 二维码（ptqrshow 图片 + qrsig，ptqrlogin 轮询，成功后换 cookie）
+    func hash33(_ s: String) -> Int {
+        var e = 0
+        for c in s.unicodeScalars { e += (e << 5) + Int(c.value) }
+        return e & 0x7fffffff
+    }
+    func qqQR() async {
+        let t = String(format: "%.17f", Double.random(in: 0..<1))
+        let show = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(t)&daid=383&pt_3rd_aid=100497308"
+        let (data, _, cookie) = await req(show, referer: "https://y.qq.com/")
+        guard let img = UIImage(data: data) else { status = "二维码获取失败，点刷新或用 PC 网页登录"; return }
+        qrImage = img; status = "等待扫码"
+        let qrsig = PlatformAPI.dict(cookie)["qrsig"] ?? ""
+        guard !qrsig.isEmpty else { status = "没拿到 qrsig，用 PC 网页登录"; return }
+        let token = hash33(qrsig)
+        for _ in 0..<60 {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let ms = Int(Date().timeIntervalSince1970 * 1000)
+            let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fy.qq.com%2F&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(ms)&js_ver=24082715&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
+            let (d, _, _) = await req(url, referer: "https://y.qq.com/", cookie: "qrsig=\(qrsig)")
+            let text = String(data: d, encoding: .utf8) ?? ""
+            if text.contains("二维码未失效") { status = "等待扫码"; continue }
+            if text.contains("二维码认证中") { status = "已扫码，在手机上确认登录"; continue }
+            if text.contains("二维码已失效") { status = "二维码过期，点刷新二维码"; return }
+            if text.contains("登录成功") {
+                // 提取 check_sig 跳转地址，换取登录 cookie
+                var target = ""
+                if let a = text.range(of: "https://"), let b = text[a.lowerBound...].firstIndex(of: "'") {
+                    target = String(text[a.lowerBound..<b])
+                }
+                var all = cookie
+                if !target.isEmpty {
+                    let (_, _, c2) = await req(target, referer: "https://y.qq.com/", cookie: cookie)
+                    if !c2.isEmpty { all += "; " + c2 }
+                }
+                let (_, _, c3) = await req("https://y.qq.com/n/ryqq/profile", referer: "https://y.qq.com/", cookie: all)
+                if !c3.isEmpty { all += "; " + c3 }
+                if all.contains("p_skey") || all.contains("qqmusic_key") || all.contains("qm_keyst") {
+                    saveLogin(all)
+                } else {
+                    status = "扫码成功但没换到 QQ音乐 cookie，用 PC 网页登录兜底"
+                }
+                return
+            }
+            status = "等待扫码"
+        }
+        status = "二维码过期，点刷新二维码"
+    }
+    // 短信验证码：网易云官方接口；其他平台未接通如实提示
+    func sendSMS(phone: String) async -> String {
+        guard platform.name == "网易云" else { return "\(platform.name)短信登录暂未接通，用扫码或 PC 网页登录" }
+        let (data, _, _) = await req("https://music.163.com/api/sms/captcha/sent?cellphone=\(phone)", referer: "https://music.163.com/")
+        return PlatformAPI.int(json(data)["code"]) == 200 ? "验证码已发送" : "发送失败：\(PlatformAPI.str(json(data)["message"]))"
+    }
+    func loginSMS(phone: String, code: String) async -> String {
+        guard platform.name == "网易云" else { return "\(platform.name)短信登录暂未接通，用扫码或 PC 网页登录" }
+        let (data, _, cookie) = await req("https://music.163.com/api/login/cellphone?phone=\(phone)&captcha=\(code)&countrycode=86", referer: "https://music.163.com/")
+        if PlatformAPI.int(json(data)["code"]) == 200, cookie.contains("MUSIC_U") {
+            saveLogin(cookie); return "登录成功"
+        }
+        return "登录失败：\(PlatformAPI.str(json(data)["msg"] ?? json(data)["message"]))"
+    }
+}
+
+struct AccountView: View {
+    @State private var selected = "汽水"
+    @State private var mode = 0
+    @State private var phone = ""
+    @State private var code = ""
+    @State private var smsMsg = ""
+    @State private var webPlatform: Platform?
+    @State private var refresh = 0
+    @StateObject private var qr = QRLoginModel(platforms[3])
+    @Environment(\.dismiss) var dismiss
+    var platform: Platform { platforms.first { $0.name == selected } ?? platforms[0] }
+    func icon(_ name: String) -> (String, Color) {
+        switch name {
+        case "汽水": return ("music.note", .red)
+        case "网易云": return ("cloud.fill", .red)
+        case "QQ音乐": return ("q.circle.fill", .green)
+        default: return ("dog.fill", .blue)
+        }
+    }
+    var body: some View {
+        ZStack {
+            Color(white: 0.07).ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 22) {
+                    Text("添加音乐平台账号").font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
+                        .padding(.top, 36)
+                    HStack(spacing: 10) {
+                        ForEach(platforms) { pf in
+                            let on = pf.name == selected
+                            Button {
+                                selected = pf.name
+                                if mode == 0 { qr.start(pf) }
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: icon(pf.name).0).font(.system(size: 24))
+                                    Text(pf.name).font(.system(size: 14, weight: .semibold))
+                                    Text(isLoggedIn(pf) ? "已登录" : "未登录").font(.caption2)
+                                        .foregroundStyle(isLoggedIn(pf) ? .green : .gray)
+                                }
+                                .frame(maxWidth: .infinity).padding(.vertical, 14)
+                                .foregroundStyle(on ? icon(pf.name).1 : .gray)
+                                .background(on ? icon(pf.name).1.opacity(0.16) : Color.white.opacity(0.05),
+                                            in: RoundedRectangle(cornerRadius: 16))
+                            }.buttonStyle(SpringButton())
+                        }
+                    }.padding(.horizontal, 20)
+                    Picker("", selection: $mode) {
+                        Text("扫码").tag(0); Text("短信验证码").tag(1)
+                    }.pickerStyle(.segmented).padding(.horizontal, 20)
+                    .onChange(of: mode) { _, m in
+                        if m == 0 { qr.start(platform) } else { qr.stop() }
+                    }
+                    if mode == 0 {
+                        Text("请使用已登录的\(selected) App 扫码并确认登录")
+                            .font(.subheadline).foregroundStyle(.gray)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 24).fill(.white)
+                                .frame(width: 252, height: 252)
+                            if let img = qr.qrImage {
+                                Image(uiImage: img).resizable().interpolation(.none)
+                                    .frame(width: 224, height: 224)
+                            } else {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "qrcode").font(.system(size: 54)).foregroundStyle(.gray)
+                                    Text("暂无二维码").foregroundStyle(.gray)
+                                }
+                            }
+                        }
+                        Text(qr.status).foregroundStyle(qr.done ? .green : .gray)
+                        Button("刷新二维码") { qr.start(platform) }.foregroundStyle(.red)
+                    } else {
+                        VStack(spacing: 14) {
+                            TextField("手机号", text: $phone).keyboardType(.phonePad)
+                                .padding().background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                                .foregroundStyle(.white)
+                            HStack(spacing: 12) {
+                                TextField("验证码", text: $code).keyboardType(.numberPad)
+                                    .padding().background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                                    .foregroundStyle(.white)
+                                Button("发送验证码") {
+                                    Task { smsMsg = await qr.sendSMS(phone: phone) }
+                                }.foregroundStyle(.red)
+                            }
+                            Button("登录") {
+                                Task {
+                                    smsMsg = await qr.loginSMS(phone: phone, code: code)
+                                    refresh += 1
+                                }
+                            }.bold().foregroundStyle(.white)
+                            if !smsMsg.isEmpty { Text(smsMsg).font(.caption).foregroundStyle(.gray) }
+                        }.padding(.horizontal, 20)
+                    }
+                    Button("PC 网页登录（兜底）") { webPlatform = platform }
+                        .foregroundStyle(.gray)
+                    if isLoggedIn(platform) {
+                        Button("退出\(selected)登录") { logout(platform) }.foregroundStyle(.red)
+                    }
+                    Button("取消") { qr.stop(); dismiss() }.foregroundStyle(.gray)
+                        .padding(.bottom, 30)
+                }
+            }
+        }
+        .id(refresh)
+        .onAppear { if mode == 0 { qr.start(platform) } }
+        .onDisappear { qr.stop() }
+        .onChange(of: qr.done) { _, d in if d { refresh += 1 } }
+        .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf) }
+    }
+    func isLoggedIn(_ pf: Platform) -> Bool { UserDefaults.standard.bool(forKey: "login_\(pf.name)") }
+    func logout(_ pf: Platform) {
+        UserDefaults.standard.removeObject(forKey: "login_\(pf.name)")
+        UserDefaults.standard.removeObject(forKey: "cookie_\(pf.name)")
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            for c in cookies where c.domain.contains(pf.domain) { store.delete(c) }
+        }
+        refresh += 1
     }
 }
 
@@ -607,7 +982,7 @@ struct SearchView: View {
             guard let id=d["id"] as? Int, let name=d["name"] as? String else{return nil}
             let artists=(d["artists"] as? [[String:Any]])?.compactMap{$0["name"] as? String}.joined(separator:"/") ?? ""
             let album=(d["album"] as? [String:Any])?["name"] as? String ?? ""
-            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:["（歌词待音源解析）"],platform:"网易云",source:"wy",rawId:"\(id)")
+            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:[],platform:"网易云",source:"wy",rawId:"\(id)")
         }
         msg=results.isEmpty ? "没搜到" : "点歌曲加入待放（播放需导入音源解析）"
     }
@@ -1022,7 +1397,7 @@ enum PlatformAPI {
             let al = (d["al"] as? [String: Any]) ?? (d["album"] as? [String: Any]) ?? [:]
             let ars = dicts(d["ar"] ?? d["artists"]).map { str($0["name"]) }.joined(separator: "/")
             return Song(id: "wy\(str(d["id"]))", title: str(d["name"]), artist: ars, album: str(al["name"]),
-                        colors: colors("网易云"), lyrics: ["（歌词待音源解析）"], platform: "网易云",
+                        colors: colors("网易云"), lyrics: [], platform: "网易云",
                         source: "wy", rawId: str(d["id"]), img: str(al["picUrl"]),
                         durationSec: Double(int(d["dt"] ?? d["duration"])) / 1000)
         }
@@ -1031,7 +1406,7 @@ enum PlatformAPI {
     // QQ音乐：fcg_user_created_diss 拿创建歌单，fcg_ucc_getcdinfo_byids_cp 拿歌曲
     static func qqUin(_ c: String) -> String {
         let d = dict(c)
-        for k in ["uin", "qqmusic_uin", "p_uin", "login_uin", "wxuin"] {
+        for k in ["uin", "qqmusic_uin", "p_uin", "login_uin", "wxuin", "pt2gguin", "superuin", "pt_recent_uins"] {
             let v = (d[k] ?? "").filter { $0.isNumber }
             if !v.isEmpty, v != "0" { return v }
         }
@@ -1074,7 +1449,7 @@ enum PlatformAPI {
             return Song(id: "tx\(mid)", title: str(d["name"] ?? d["songname"] ?? d["title"]),
                         artist: dicts(d["singer"]).map { str($0["name"]) }.joined(separator: "/"),
                         album: str(album["name"] ?? d["albumname"]), colors: colors("QQ音乐"),
-                        lyrics: ["（歌词待音源解析）"], platform: "QQ音乐", source: "tx", rawId: mid,
+                        lyrics: [], platform: "QQ音乐", source: "tx", rawId: mid,
                         hash: str(file["media_mid"] ?? d["media_mid"]),
                         img: albummid.isEmpty ? "" : "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albummid).jpg",
                         durationSec: Double(int(d["interval"])))
@@ -1167,7 +1542,7 @@ enum PlatformAPI {
         let hash = str(d["hash"] ?? d["Hash"])
         let dur = int(d["timelength"] ?? d["duration"])
         return Song(id: "kg\(hash)", title: title, artist: artist, album: str(d["album_name"] ?? d["albumname"]),
-                    colors: colors("酷狗"), lyrics: ["（歌词待音源解析）"], platform: "酷狗",
+                    colors: colors("酷狗"), lyrics: [], platform: "酷狗",
                     source: "kg", rawId: str(d["audio_id"] ?? d["album_audio_id"] ?? d["id"]), hash: hash,
                     img: str(d["cover"] ?? d["imgurl"] ?? d["album_img"]),
                     durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur))
@@ -1241,7 +1616,7 @@ enum PlatformAPI {
             out.append(Song(id: "qs\(str(t["id"]))", title: str(t["name"]),
                             artist: dicts(t["artists"]).map { str($0["name"]) }.joined(separator: "/"),
                             album: str(album["name"]), colors: colors("汽水"),
-                            lyrics: ["（歌词待音源解析）"], platform: "汽水", source: "qs",
+                            lyrics: [], platform: "汽水", source: "qs",
                             rawId: str(t["id"]), img: sodaCover(album),
                             durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur)))
         }
