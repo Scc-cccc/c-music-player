@@ -11,6 +11,9 @@ struct CMusicActivityAttributes: ActivityAttributes {
         var playing: Bool
         var progress: Double
         var endDate: Date?
+        var lyric: String = ""
+        // Downscaled cover JPEG (kept under ~2.8KB; Activity content state is capped near 4KB).
+        var coverData: Data? = nil
     }
     var appName: String = "C Music"
 }
