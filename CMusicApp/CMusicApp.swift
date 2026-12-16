@@ -2625,6 +2625,24 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
     // 更不许把 cookie 存到切过去的平台名下
     private var generation = 0
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    // 手动检测：点「检测登录状态」立即打断轮询等待、马上查一次（限流退避中也能推进）
+    private var manualCheck = false
+    func requestManualCheck() {
+        manualCheck = true
+        if !done { status = "正在检测登录状态…" }
+    }
+    // 分片等待：手动检测可打断；返回 true 表示被手动打断
+    func waitPoll(_ seconds: Double) async -> Bool {
+        var left = seconds
+        while left > 0 {
+            if manualCheck { manualCheck = false; return true }
+            let slice = min(left, 0.25)
+            try? await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
+            left -= slice
+        }
+        if manualCheck { manualCheck = false; return true }
+        return false
+    }
     init(_ pf: Platform) { platform = pf }
     func stop() {
         generation += 1
@@ -2733,7 +2751,7 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
         var successNoCookie = 0
         for _ in 0..<200 {
             if !alive(gen) { return }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await waitPoll(1.5)
             if !alive(gen) { return }
             let cookieIn = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
             let (d, _, cookie) = await req("https://music.163.com/api/login/qrcode/client/login?type=1&key=\(unikey)&csrf_token=", referer: "https://music.163.com/", cookie: cookieIn)
@@ -2784,7 +2802,7 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
         var scanned = false
         for _ in 0..<200 {
             if !alive(gen) { return }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await waitPoll(1.5)
             if !alive(gen) { return }
             let ms = Int(Date().timeIntervalSince1970 * 1000)
             let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fy.qq.com%2F&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(ms)&js_ver=24082715&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
@@ -2858,6 +2876,10 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
                 ? "https://bff-pc.qishui.com/light/invoke/scan_login?token=\(token)&os=Windows&computer_name=C%20Music"
                 : PlatformAPI.str(d["qrcode_index_url"]))
         status = "等待扫码"
+        // 请求只带取码时下发的固定 cookie（对照可用实现）：把每轮响应 cookie
+        // 累积回带会让请求指纹每轮都变、cookie 头越滚越大，更容易触发限流。
+        // 登录 cookie 单独收集在 cookies 里判定/保存，不回带进轮询请求。
+        let fixedCookie = cookie0
         var cookies = PlatformAPI.dict(cookie0)
         let checkURL = "https://api.qishui.com/passport/web/check_qrconnect/?" + enc([
             ("passport_jssdk_version", "2.4.13"), ("passport_jssdk_type", "normal"),
@@ -2871,14 +2893,16 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
         let deadline = expire > 0 ? Date(timeIntervalSince1970: TimeInterval(expire)) : Date().addingTimeInterval(300)
         var confirmed = false
         var scanned = false
-        var backoff: UInt64 = 1_500_000_000
+        // 轮询降频：1.5 秒一轮太密，确认前后连打触发 error_code=7 限流，
+        // 限流后状态停在已扫码、cookie 永远拿不到。改 3 秒一轮 + 随机抖动，
+        // 限流时退避拉长等窗口过去（手动检测可打断立即查）。
+        var interval = 3.0
         var scannedAt: Date? = nil
         while Date() < deadline {
             if !alive(gen) { return }
-            try? await Task.sleep(nanoseconds: backoff)
+            _ = await waitPoll(interval + Double.random(in: 0...0.8))
             if !alive(gen) { return }
-            let cookieStr = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-            let (cd, respHeaders, cc) = await req(checkURL, cookie: cookieStr, method: "POST", body: form, ua: ua, headers: headers)
+            let (cd, respHeaders, cc) = await req(checkURL, cookie: fixedCookie, method: "POST", body: form, ua: ua, headers: headers)
             for (k, v) in PlatformAPI.dict(cc) { cookies[k] = v }
             // HTTPCookie 解析可能丢多条 Set-Cookie 里的 sessionid，再从原始头兜底抓
             if let raw = respHeaders["Set-Cookie"] ?? respHeaders["set-cookie"] {
@@ -2921,14 +2945,15 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
                 return
             }
             if errCode == 7 {
-                // 限流：退避降频（2s→5s→10s→20s 封顶），状态文案保留进度不回退
-                backoff = min(backoff * 2 + 1_000_000_000, 20_000_000_000)
+                // 限流：退避拉长（6s→12s→20s→30s 封顶）等限流窗口过去，
+                // 状态文案保留进度不回退；点「检测登录状态」可立即重试一次
+                interval = min(interval * 2, 30)
                 status = confirmed ? "已扫码确认，等待登录结果（接口限流，自动重试）"
                     : scanned ? "已扫码，请在手机上确认登录（接口限流，自动重试）"
                     : "等待扫码（接口限流，自动重试）"
                 continue
             }
-            backoff = 1_500_000_000
+            interval = 3.0
             if PlatformAPI.str(cdata["account_flow"]) == "verify" || errCode == 2046 {
                 status = "已扫码，但汽水要求短信验证，本版走不了。用下面 PC 网页登录完成。"
                 return
@@ -3007,7 +3032,7 @@ final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
         var successNoToken = 0
         for _ in 0..<200 {
             if !alive(gen) { return }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            _ = await waitPoll(1.5)
             if !alive(gen) { return }
             let obj = await kgGet("/v2/get_userinfo_qrcode",
                                   ["plat": "4", "appid": "3116", "srcappid": "2919", "qrcode": key])
@@ -3182,6 +3207,9 @@ struct AccountView: View {
                     if mode == 0 {
                         Text(selected == "汽水" ? "请使用已登录的抖音 App 扫码并确认登录（汽水 App 扫码无法完成确认）" : "请使用已登录的\(selected) App 扫码并确认登录")
                             .font(.subheadline).foregroundStyle(.gray)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 24)
                         ZStack {
                             RoundedRectangle(cornerRadius: 24).fill(.white)
                                 .frame(width: 252, height: 252)
@@ -3196,6 +3224,13 @@ struct AccountView: View {
                             }
                         }
                         Text(qr.status).foregroundStyle(qr.done ? .green : .gray)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 24)
+                        Button("检测登录状态") { Haptics.tap(); qr.requestManualCheck() }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22).padding(.vertical, 10)
+                            .background(Color.white.opacity(0.12), in: Capsule())
                         Button("刷新二维码") { Haptics.tap(); qr.start(platform) }.foregroundStyle(.red)
                     } else {
                         VStack(spacing: 14) {
