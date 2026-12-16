@@ -9,6 +9,12 @@
 /* Begin PBXBuildFile section */
 		FB0000000000000000000001 /* CMusicApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000001 /* CMusicApp.swift */; };
 		FB0000000000000000000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000009 /* Assets.xcassets */; };
+		CC0000000000000000000011 /* CMusicActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000000000000000000000C /* CMusicActivityAttributes.swift */; };
+		CC0000000000000000000012 /* CMusicPlayPauseIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000000000000000000000D /* CMusicPlayPauseIntent.swift */; };
+		CC000000000000000000000E /* CMusicWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000000000000000000000A /* CMusicWidget.swift */; };
+		CC000000000000000000000F /* CMusicActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000000000000000000000C /* CMusicActivityAttributes.swift */; };
+		CC0000000000000000000010 /* CMusicPlayPauseIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC000000000000000000000D /* CMusicPlayPauseIntent.swift */; };
+		CC0000000000000000000013 /* CMusicWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = CC0000000000000000000001 /* CMusicWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -16,10 +22,46 @@
 		FA0000000000000000000008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		FA0000000000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA000000000000000000000F /* CMusicApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CMusicApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CC000000000000000000000C /* CMusicActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CMusicActivityAttributes.swift; sourceTree = "<group>"; };
+		CC000000000000000000000D /* CMusicPlayPauseIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CMusicPlayPauseIntent.swift; sourceTree = "<group>"; };
+		CC000000000000000000000A /* CMusicWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CMusicWidget.swift; sourceTree = "<group>"; };
+		CC000000000000000000000B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		CC0000000000000000000001 /* CMusicWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CMusicWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		CC0000000000000000000016 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CC0000000000000000000002;
+			remoteInfo = CMusicWidget;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		CC0000000000000000000014 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				CC0000000000000000000013 /* CMusicWidget.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		AA000000000000000000000D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC0000000000000000000007 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -33,6 +75,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000004 /* CMusicApp */,
+				CC0000000000000000000009 /* CMusicWidget */,
 				AA0000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -41,6 +84,7 @@
 			isa = PBXGroup;
 			children = (
 				AA000000000000000000000F /* CMusicApp.app */,
+				CC0000000000000000000001 /* CMusicWidget.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -49,10 +93,21 @@
 			isa = PBXGroup;
 			children = (
 				FA0000000000000000000001 /* CMusicApp.swift */,
+				CC000000000000000000000C /* CMusicActivityAttributes.swift */,
+				CC000000000000000000000D /* CMusicPlayPauseIntent.swift */,
 				FA0000000000000000000008 /* Info.plist */,
 				FA0000000000000000000009 /* Assets.xcassets */,
 			);
 			path = CMusicApp;
+			sourceTree = "<group>";
+		};
+		CC0000000000000000000009 /* CMusicWidget */ = {
+			isa = PBXGroup;
+			children = (
+				CC000000000000000000000A /* CMusicWidget.swift */,
+				CC000000000000000000000B /* Info.plist */,
+			);
+			path = CMusicWidget;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -65,15 +120,34 @@
 				AA000000000000000000000C /* Sources */,
 				AA000000000000000000000D /* Frameworks */,
 				AA000000000000000000000E /* Resources */,
+				CC0000000000000000000014 /* Embed App Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				CC0000000000000000000015 /* PBXTargetDependency */,
 			);
 			name = CMusicApp;
 			productName = CMusicApp;
 			productReference = AA000000000000000000000F /* CMusicApp.app */;
 			productType = "com.apple.product-type.application";
+		};
+		CC0000000000000000000002 /* CMusicWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CC0000000000000000000003 /* Build configuration list for PBXNativeTarget "CMusicWidget" */;
+			buildPhases = (
+				CC0000000000000000000006 /* Sources */,
+				CC0000000000000000000007 /* Frameworks */,
+				CC0000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CMusicWidget;
+			productName = CMusicWidget;
+			productReference = CC0000000000000000000001 /* CMusicWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -86,6 +160,9 @@
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
 					AA0000000000000000000005 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					CC0000000000000000000002 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 				};
@@ -104,6 +181,7 @@
 			projectRoot = "";
 			targets = (
 				AA0000000000000000000005 /* CMusicApp */,
+				CC0000000000000000000002 /* CMusicWidget */,
 			);
 		};
 /* End PBXProject section */
@@ -117,6 +195,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		CC0000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -125,10 +210,30 @@
 			buildActionMask = 2147483647;
 			files = (
 				FB0000000000000000000001 /* CMusicApp.swift in Sources */,
+				CC0000000000000000000011 /* CMusicActivityAttributes.swift in Sources */,
+				CC0000000000000000000012 /* CMusicPlayPauseIntent.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC0000000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CC000000000000000000000E /* CMusicWidget.swift in Sources */,
+				CC000000000000000000000F /* CMusicActivityAttributes.swift in Sources */,
+				CC0000000000000000000010 /* CMusicPlayPauseIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		CC0000000000000000000015 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CC0000000000000000000002 /* CMusicWidget */;
+			targetProxy = CC0000000000000000000016 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		AA0000000000000000000008 /* Debug */ = {
@@ -166,6 +271,7 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.az.cmusic.player;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = CMUSIC_APP;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -187,7 +293,56 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.az.cmusic.player;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = CMUSIC_APP;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		CC0000000000000000000004 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = CMusicWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.az.cmusic.player.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		CC0000000000000000000005 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = CMusicWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.az.cmusic.player.widget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
@@ -209,6 +364,15 @@
 			buildConfigurations = (
 				AA000000000000000000000A /* Debug */,
 				AA000000000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CC0000000000000000000003 /* Build configuration list for PBXNativeTarget "CMusicWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CC0000000000000000000004 /* Debug */,
+				CC0000000000000000000005 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
