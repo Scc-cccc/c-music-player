@@ -204,6 +204,7 @@ func hex(_ s:String)->Color{
     private var liveActivity: Activity<CMusicActivityAttributes>?
     private var rateObs: NSKeyValueObservation?
     private var statusObs: NSKeyValueObservation?
+    private var itemObs: NSKeyValueObservation?
     private var wasPlayingBeforeInterruption = false
     private var lastPlayAt = Date.distantPast
     // 当前这首是否真的出过声（rate > 0 过）。没出过声就停（解析/缓冲/灵动岛切歌）
@@ -215,6 +216,8 @@ func hex(_ s:String)->Color{
     // 选过歌后关闭，之后没歌只提示（仅限刚进 App 未选歌时）
     private var launchRandomAvailable = true
     private var randomLoading = false
+    // 解析/播放失败自动跳下一首的连续次数（真出声后清零），防整张歌单解析不到时无限跳
+    private var autoSkipCount = 0
     // 当前待放队列来自哪张歌单（单曲播放时清空，不覆盖最近歌单记录）
     private var currentPlaylistInfo: PlaylistInfo?
     private var currentPlaylistName = ""
@@ -292,8 +295,29 @@ func hex(_ s:String)->Color{
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel()
         syncLiveActivity()
     }
+    // 解析不到/链接播不了时自动跳下一首（最多连跳 5 首），整张待放不卡在一首上
+    private func autoSkipAfterFailure() -> Bool {
+        guard queue.count > 1, autoSkipCount < min(5, queue.count - 1) else { return false }
+        autoSkipCount += 1
+        msg = "这首播不了，自动下一首…"
+        index = (index + 1) % queue.count
+        playing = true
+        restart()
+        return true
+    }
     private func observePlayer(_ player: AVPlayer) {
-        rateObs?.invalidate(); statusObs?.invalidate()
+        rateObs?.invalidate(); statusObs?.invalidate(); itemObs?.invalidate()
+        itemObs = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor in
+                guard let self = self, self.playing, self.av?.currentItem === item else { return }
+                if !self.autoSkipAfterFailure() {
+                    self.playing = false
+                    self.msg = "这首播不了，换一首试试"
+                    self.syncLiveActivity()
+                }
+            }
+        }
         rateObs = player.observe(\.rate, options: [.new]) { [weak self] pl, _ in
             Task { @MainActor in self?.checkPlayerStopped(pl) }
         }
@@ -305,7 +329,7 @@ func hex(_ s:String)->Color{
     // 灵动岛切歌后新歌还在解析/缓冲、没真正出过声时 rate 也是 0，那不是被占用，
     // 必须 playerDidPlay 为真才判定，避免进 App 看到「被占用」误报
     private func checkPlayerStopped(_ player: AVPlayer) {
-        if player.rate > 0 { playerDidPlay = true }
+        if player.rate > 0 { playerDidPlay = true; autoSkipCount = 0 }
         guard playing, playerDidPlay, av === player, player.rate == 0, player.timeControlStatus == .paused else { return }
         guard player.currentItem?.status == .readyToPlay else { return }
         guard Date().timeIntervalSince(lastPlayAt) > 2.5 else { return }
@@ -336,11 +360,33 @@ func hex(_ s:String)->Color{
     // 整张歌单进待放）；没有最近记录才随机抽歌单/歌曲
     private func launchPlay() {
         guard !randomLoading else { return }
-        if let recent = loadRecentPlaylist(), !recent.tracks.isEmpty {
-            let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
-            let pick = recent.tracks.first(where: { $0.id == songId }) ?? recent.tracks[0]
-            playSong(pick, all: recent.tracks, playlist: recent.playlist, playlistName: recent.name)
-            return
+        if let recent = loadRecentPlaylist() {
+            // 有歌单信息就重新拉整张歌单：本地快照可能只有一首（收藏只有一首时
+            // 存的、或旧版本存残的），只用快照待放就只有一首。拉不到再用快照兜底
+            if let pl = recent.playlist {
+                randomLoading = true
+                msg = "加载最近歌单…"
+                Task {
+                    let fresh = try? await PlatformAPI.tracks(pl)
+                    randomLoading = false
+                    guard song == nil, launchRandomAvailable else { return }
+                    let tracks = (fresh != nil && !fresh!.isEmpty) ? fresh! : recent.tracks
+                    // 整张都拉不到、快照又只有一首：别只播一首，改随机抽整张歌单
+                    if tracks.count <= 1, fresh == nil { randomPlayOnLaunch(); return }
+                    let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
+                    let pick = tracks.first(where: { $0.id == songId }) ?? tracks[0]
+                    msg = ""
+                    playSong(pick, all: tracks, playlist: pl, playlistName: recent.name)
+                }
+                return
+            }
+            if recent.tracks.count > 1 {
+                let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
+                let pick = recent.tracks.first(where: { $0.id == songId }) ?? recent.tracks[0]
+                playSong(pick, all: recent.tracks, playlist: recent.playlist, playlistName: recent.name)
+                return
+            }
+            // 快照只有一首又没有歌单信息可重拉：落到随机抽整张歌单，不只播一首
         }
         randomPlayOnLaunch()
     }
@@ -353,6 +399,13 @@ func hex(_ s:String)->Color{
     // 明确从一张歌单点播时记下整张快照（解析链接会过期，快照里去掉，下次重新解析/走缓存）
     private func saveRecentPlaylist() {
         guard !queue.isEmpty, currentPlaylistInfo != nil || !currentPlaylistName.isEmpty else { return }
+        // 同一张歌单已有更大的快照时不许用小队列覆盖（待放被清空到一首后
+        // 再点播会把最近歌单存成一首，下次进 App 就只有一首）
+        if let old = loadRecentPlaylist(), old.tracks.count > queue.count,
+           old.playlist?.id == currentPlaylistInfo?.id, currentPlaylistInfo != nil {
+            if let cur = song { UserDefaults.standard.set(cur.id, forKey: "recentSongId") }
+            return
+        }
         let slim = queue.map { t -> Song in var c = t; c.url = nil; c.lyrics = []; return c }
         let recent = RecentPlaylist(playlist: currentPlaylistInfo,
                                     name: currentPlaylistInfo?.name ?? currentPlaylistName,
@@ -403,7 +456,9 @@ func hex(_ s:String)->Color{
                     : "随机选歌失败：\(errors[0])"
                 return
             }
-            // 随机顺序逐个试，最多试 6 张，某张拉不到/为空就换下一张
+            // 随机顺序逐个试，最多试 6 张，某张拉不到/为空就换下一张；
+            // 只有一首的（比如收藏只有一首）先记下兜底，优先整张歌单进待放
+            var singleFallback: (Song, [Song], PlaylistInfo?, String)? = nil
             for cand in candidates.shuffled().prefix(6) {
                 let tracks: [Song]
                 if let pl = cand.playlist {
@@ -416,6 +471,10 @@ func hex(_ s:String)->Color{
                     tracks = favSongs
                 }
                 guard song == nil, launchRandomAvailable else { return }
+                if tracks.count == 1, singleFallback == nil {
+                    singleFallback = (tracks[0], tracks, cand.playlist, cand.name)
+                    continue
+                }
                 if let pick = tracks.randomElement() {
                     msg = ""
                     playSong(pick, all: tracks, playlist: cand.playlist,
@@ -423,12 +482,39 @@ func hex(_ s:String)->Color{
                     return
                 }
             }
+            if let fb = singleFallback {
+                msg = ""
+                playSong(fb.0, all: fb.1, playlist: fb.2,
+                         playlistName: fb.2 == nil ? fb.3 : nil)
+                return
+            }
             playing = false
             msg = errors.isEmpty ? "歌单里没有可播的歌曲，先去歌单选一首" : "随机选歌失败：\(errors[0])"
         }
     }
-    func skipNext() { playing = true; next() }
-    func skipPrev() { playing = true; prev() }
+    func skipNext() { autoSkipCount = 0; playing = true; next() }
+    func skipPrev() { autoSkipCount = 0; playing = true; prev() }
+    // 灵动岛按钮在后台唤起 App：intent 必须等到真出声再返回，否则系统把
+    // App 挂起，音源解析 Task 被冻住，切了歌却不播放
+    func skipNextAndWait() async { skipNext(); await waitPlaybackStart() }
+    func skipPrevAndWait() async { skipPrev(); await waitPlaybackStart() }
+    func toggleAndWait() async {
+        toggle()
+        if playing { await waitPlaybackStart() }
+    }
+    private func waitPlaybackStart() async {
+        let deadline = Date().addingTimeInterval(25)
+        while Date() < deadline {
+            if !playing { return }
+            if (av?.rate ?? 0) > 0 { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+    func playAt(_ i: Int) {
+        guard queue.indices.contains(i) else { return }
+        autoSkipCount = 0
+        index = i; playing = true; restart()
+    }
     // 播放器真实时间（progress 是 0.1 秒定时器刷的，拿它算歌词会慢一拍）
     var playhead: Double {
         if let t = av?.currentTime().seconds, t.isFinite { return t }
@@ -440,6 +526,7 @@ func hex(_ s:String)->Color{
     }
     func playSong(_ s: Song, all: [Song]? = nil, playlist: PlaylistInfo? = nil, playlistName: String? = nil) {
         launchRandomAvailable = false
+        autoSkipCount = 0
         if let all = all, !all.isEmpty {
             queue = all
             index = all.firstIndex(where: { $0.id == s.id }) ?? 0
@@ -499,6 +586,8 @@ func hex(_ s:String)->Color{
                     if self.playing { self.start(url: u) } else { self.syncLiveActivity() }
                 } catch {
                     guard self.song?.id == targetId else { return }
+                    // 这首解析不到别停在那不动：待放里还有歌就自动跳下一首继续播
+                    if self.autoSkipAfterFailure() { return }
                     self.playing = false
                     self.syncLiveActivity()
                     self.msg = "解析不到播放链接：\((error as? APIError)?.msg ?? error.localizedDescription)"
@@ -613,7 +702,7 @@ func hex(_ s:String)->Color{
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
-                if av.rate > 0 { s.playerDidPlay = true }
+                if av.rate > 0 { s.playerDidPlay = true; s.autoSkipCount = 0 }
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
@@ -1253,8 +1342,8 @@ struct QueueView: View {
     var body: some View {
         NavigationStack{
             List{
-                ForEach(Array(p.queue.enumerated()),id:\.element.id){ i,s in
-                    HStack{ SongRow(song:s,p:p,showPlay:true){ p.playSong(s) }
+                ForEach(Array(p.queue.enumerated()),id:\.offset){ i,s in
+                    HStack{ SongRow(song:s,p:p,showPlay:true){ p.playAt(i) }
                         if i==p.index{ Text("正在播放").font(.caption).foregroundStyle(.green) }
                         else if i==p.index+1{ Text("下一首").font(.caption).foregroundStyle(.secondary) } }
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
@@ -2037,6 +2126,11 @@ struct SourceEditView: View {
 }
 
 struct SettingsView: View {
+    var appVersion: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return v == b ? "v\(v)" : "v\(v) (\(b))"
+    }
     @ObservedObject var p:Player
     @ObservedObject var cache = SongCache.shared
     @State private var link=""; @State private var msg=""; @State private var busy=false
@@ -2086,7 +2180,10 @@ struct SettingsView: View {
                     Text("下次播同一首直接走本地缓存，不用重新解析。超过上限自动删最久没播的。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("关于"){ Text("C Music v1 原型") }
+                Section("关于"){
+                    HStack{ Text("开发者"); Spacer(); Text("Scc-ccc").foregroundStyle(.secondary) }
+                    HStack{ Text("版本"); Spacer(); Text(appVersion).foregroundStyle(.secondary) }
+                }
             }.navigationTitle("设置")
             .onAppear{ cache.refreshStats() }
             .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
@@ -2158,6 +2255,7 @@ final class SourceEngine {
     private var contexts:[JSContext]=[]   // 保持存活，后续解析播放链接要用
     var loadedLink = ""
     var requestLog: [String] = []
+    private var handlerSeq = 0
     func logLine(_ line: String) {
         requestLog.append(line)
         if requestLog.count > 30 { requestLog.removeFirst(requestLog.count - 30) }
@@ -2815,20 +2913,24 @@ extension SourceEngine {
                     if let url = url, url.hasPrefix("http") { finish(.success(url)) }
                     else { finish(.failure(APIError(msg: err ?? "音源没返回链接"))) }
                 }
-                ctx.setObject(doneBlock, forKeyedSubscript: "__nativeDone" as NSString)
+                // 每次调用用独立回调名：共用 __nativeDone 时切歌并发解析会互相
+                // 覆盖回调，先后两首的解析都收不到结果，切了歌不播放
+                self.handlerSeq += 1
+                let cbName = "__nativeDone\(self.handlerSeq)"
+                ctx.setObject(doneBlock, forKeyedSubscript: cbName as NSString)
                 let js = """
                 (function(){
                   try{
                     var h = __lxHandlers['request'];
-                    if(!h){ __nativeDone('音源没有 request 处理器', null); return; }
+                    if(!h){ \(cbName)('音源没有 request 处理器', null); return; }
                     var r = h({source:'\(song.source)', action:'musicUrl', info:{type:'\(quality)', musicInfo:\(infoJson)}});
                     Promise.resolve(r).then(function(u){
-                      if(typeof u === 'string'){ __nativeDone(null, u); }
-                      else if(u && u.url){ __nativeDone(null, u.url); }
-                      else if(u && u.data && u.data.url){ __nativeDone(null, u.data.url); }
-                      else { __nativeDone('音源返回了非链接：' + JSON.stringify(u).slice(0,120), null); }
-                    }).catch(function(e){ __nativeDone(String((e && e.message) || e), null); });
-                  }catch(e){ __nativeDone(String((e && e.message) || e), null); }
+                      if(typeof u === 'string'){ \(cbName)(null, u); }
+                      else if(u && u.url){ \(cbName)(null, u.url); }
+                      else if(u && u.data && u.data.url){ \(cbName)(null, u.data.url); }
+                      else { \(cbName)('音源返回了非链接：' + JSON.stringify(u).slice(0,120), null); }
+                    }).catch(function(e){ \(cbName)(String((e && e.message) || e), null); });
+                  }catch(e){ \(cbName)(String((e && e.message) || e), null); }
                 })();
                 """
                 let logStart = self.requestLog.count
