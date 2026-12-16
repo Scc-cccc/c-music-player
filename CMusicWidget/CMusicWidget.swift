@@ -28,7 +28,9 @@ struct CoverView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
+        .background(Color.black)
+        // 圆角只切一点点：之前 0.22 的大圆角把封面四角切掉，看起来像被遮挡
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.12))
     }
 }
 
@@ -114,33 +116,42 @@ struct CMusicLiveActivity: Widget {
             LockScreenView(state: context.state)
         } dynamicIsland: { context in
             DynamicIsland {
+                // 展开态封面不放 leading 侧翼：那块会被灵动岛摄像头/边缘遮挡裁切。
+                // 封面进底部全宽区，和歌名歌手歌词一排，完整显示
                 DynamicIslandExpandedRegion(.leading) {
-                    CoverView(state: context.state, size: 44)
+                    Image(systemName: "music.note")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.leading, 6)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     StateIcon(playing: context.state.playing)
                         .padding(.trailing, 6)
                 }
-                DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 1) {
-                        Text(context.state.title).font(.headline).lineLimit(1)
-                        Text(context.state.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 7) {
-                        if !context.state.lyric.isEmpty {
-                            Text(context.state.lyric)
-                                .font(.caption).foregroundStyle(.white.opacity(0.9))
-                                .lineLimit(1).multilineTextAlignment(.center)
+                    VStack(spacing: 8) {
+                        HStack(spacing: 12) {
+                            CoverView(state: context.state, size: 52)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(context.state.title).font(.headline).lineLimit(1)
+                                Text(context.state.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                if !context.state.lyric.isEmpty {
+                                    Text(context.state.lyric)
+                                        .font(.caption).foregroundStyle(.white.opacity(0.9))
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
                         }
                         ControlsView(state: context.state, big: 32)
                         ProgressLine(state: context.state)
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 6)
                 }
             } compactLeading: {
-                CoverView(state: context.state, size: 22)
+                // 紧凑态封面缩小一点并留边距，不贴摄像头/岛边缘被裁
+                CoverView(state: context.state, size: 20)
+                    .padding(.leading, 2)
             } compactTrailing: {
                 StateIcon(playing: context.state.playing)
             } minimal: {
