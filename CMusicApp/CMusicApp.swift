@@ -31,6 +31,7 @@ func coverURL(_ raw: String) -> URL? {
     return URL(string: t)
 }
 
+
 func hex(_ s:String)->Color{
     var v:UInt64=0; Scanner(string:s).scanHexInt64(&v)
     return Color(red:Double((v>>16)&255)/255,green:Double((v>>8)&255)/255,blue:Double(v&255)/255)
@@ -342,9 +343,15 @@ func hex(_ s:String)->Color{
         for side in [64.0, 52.0, 44.0, 36.0] {
             let size = CGSize(width: side, height: side)
             let renderer = UIGraphicsImageRenderer(size: size)
-            let small = renderer.image { _ in
-                let scale = max(side / image.size.width, side / image.size.height)
-                let w = image.size.width * scale, h = image.size.height * scale
+            let small = renderer.image { ctx in
+                // 背景：封面填满压暗；前景：整张封面完整 fit，不裁切
+                let fill = max(side / image.size.width, side / image.size.height)
+                let fw = image.size.width * fill, fh = image.size.height * fill
+                image.draw(in: CGRect(x: (side - fw) / 2, y: (side - fh) / 2, width: fw, height: fh))
+                ctx.cgContext.setFillColor(UIColor.black.withAlphaComponent(0.55).cgColor)
+                ctx.cgContext.fill(CGRect(x: 0, y: 0, width: side, height: side))
+                let fit = min(side / image.size.width, side / image.size.height)
+                let w = image.size.width * fit, h = image.size.height * fit
                 image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
             }
             for q in [0.6, 0.45, 0.32] {
@@ -566,6 +573,7 @@ enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,
 
 struct ContentView: View {
     @StateObject var p=Player.shared
+    @AppStorage("currentAvatarURL") private var avatarURL = ""
     @State private var sheet:Sheet?
     var body: some View {
         ZStack{
@@ -578,8 +586,6 @@ struct ContentView: View {
                 VStack(spacing:5){
                     Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
-                    HStack(spacing:7){ ForEach(bgColors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
-                        Text("封面取色").font(.caption).foregroundStyle(.white.opacity(0.6)) }
                 }
                 LyricsView(p:p)
                 if !p.msg.isEmpty{ Text(p.msg).font(.caption).foregroundStyle(.white.opacity(0.85)).padding(.horizontal,24).multilineTextAlignment(.center) }
@@ -617,13 +623,14 @@ struct ContentView: View {
                 }.padding(.horizontal,24).padding(.bottom,10)
             }
             VStack(spacing:10){
-                iconBtn("person"){sheet = .account}
+                avatarBtn{sheet = .account}
                 iconBtn("magnifyingglass"){sheet = .search}
                 iconBtn("opticaldisc"){sheet = .library}
                 iconBtn("gearshape"){sheet = .settings}
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
             .padding(.trailing,16).padding(.top,6)
         }
+        .onAppear{ AccountAvatar.refreshMissing() }
         .sheet(item:$sheet){ s in
             switch s{
             case .account: AccountView()
@@ -637,6 +644,20 @@ struct ContentView: View {
         }
     }
     func fmt(_ t:Double)->String{ String(format:"%d:%02d",Int(t)/60,Int(t)%60) }
+    func avatarBtn(action:@escaping ()->Void)->some View{
+        Button(action:action){
+            if let url = coverURL(avatarURL) {
+                AsyncImage(url:url){ phase in
+                    if let image = phase.image { image.resizable().scaledToFill() }
+                    else { Image(systemName:"person").font(.system(size:17)).foregroundStyle(.white) }
+                }.frame(width:40,height:40).clipShape(Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.5),lineWidth:1))
+            } else {
+                Image(systemName:"person").font(.system(size:17)).foregroundStyle(.white)
+                    .frame(width:40,height:40).background(.white.opacity(0.16),in:Circle())
+            }
+        }.buttonStyle(SpringButton())
+    }
     func iconBtn(_ name:String,action:@escaping ()->Void)->some View{
         Button(action:action){ Image(systemName:name).font(.system(size:17)).foregroundStyle(.white)
             .frame(width:40,height:40).background(.white.opacity(0.16),in:Circle()) }
@@ -960,6 +981,7 @@ let platforms:[Platform]=[
         for (k, v) in PlatformAPI.dict(cookie) { merged[k] = v }
         UserDefaults.standard.set(merged.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forKey: "cookie_\(platform.name)")
         UserDefaults.standard.set(true, forKey: "login_\(platform.name)")
+        AccountAvatar.markLoggedIn(platform.name)
         status = "登录成功"; done = true
     }
     func run() async {
@@ -1001,9 +1023,11 @@ let platforms:[Platform]=[
     }
     // QQ：ptlogin 二维码（ptqrshow 图片 + qrsig，ptqrlogin 轮询，成功后换 cookie）
     func hash33(_ s: String) -> Int {
-        var e = 0
-        for c in s.unicodeScalars { e += (e << 5) + Int(c.value) }
-        return e & 0x7fffffff
+        // ptqrtoken 算法：JS 里 (e << 5) 是 32 位截断；Swift 普通 Int 运算
+        // 第 13 个字符就溢出崩溃，必须用 Int32 wrapping 运算
+        var e: Int32 = 0
+        for c in s.utf16 { e = e &* 33 &+ Int32(c) }
+        return Int(e & 0x7fffffff)
     }
     func qqQR() async {
         let t = String(format: "%.17f", Double.random(in: 0..<1))
@@ -1230,6 +1254,55 @@ let platforms:[Platform]=[
     }
 }
 
+// 登录头像：存各平台头像 URL，右上角显示最近登录的（没有则第一个已登录的）
+enum AccountAvatar {
+    static func markLoggedIn(_ platform: String) {
+        let defaults = UserDefaults.standard
+        let already = defaults.string(forKey: "lastLoginPlatform") == platform
+            && !(defaults.string(forKey: "avatar_\(platform)") ?? "").isEmpty
+        defaults.set(platform, forKey: "lastLoginPlatform")
+        recompute()
+        if already { return }
+        Task { @MainActor in
+            let url = await PlatformAPI.fetchAvatar(platform)
+            if !url.isEmpty {
+                defaults.set(url, forKey: "avatar_\(platform)")
+                recompute()
+            }
+        }
+    }
+    static func clear(_ platform: String) {
+        UserDefaults.standard.removeObject(forKey: "avatar_\(platform)")
+        recompute()
+    }
+    static func recompute() {
+        let defaults = UserDefaults.standard
+        var order: [String] = []
+        if let last = defaults.string(forKey: "lastLoginPlatform") { order.append(last) }
+        for pf in platforms where !order.contains(pf.name) { order.append(pf.name) }
+        for name in order where defaults.bool(forKey: "login_\(name)") {
+            let url = defaults.string(forKey: "avatar_\(name)") ?? ""
+            if !url.isEmpty { defaults.set(url, forKey: "currentAvatarURL"); return }
+        }
+        defaults.set("", forKey: "currentAvatarURL")
+    }
+    // 已登录但还没头像的平台补拉（老版本已登录的账号）
+    static func refreshMissing() {
+        recompute()
+        for pf in platforms where UserDefaults.standard.bool(forKey: "login_\(pf.name)") {
+            if (UserDefaults.standard.string(forKey: "avatar_\(pf.name)") ?? "").isEmpty {
+                Task { @MainActor in
+                    let url = await PlatformAPI.fetchAvatar(pf.name)
+                    if !url.isEmpty {
+                        UserDefaults.standard.set(url, forKey: "avatar_\(pf.name)")
+                        recompute()
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct AccountView: View {
     @State private var selected = "汽水"
     @State private var mode = 0
@@ -1342,6 +1415,7 @@ struct AccountView: View {
     func logout(_ pf: Platform) {
         UserDefaults.standard.removeObject(forKey: "login_\(pf.name)")
         UserDefaults.standard.removeObject(forKey: "cookie_\(pf.name)")
+        AccountAvatar.clear(pf.name)
         let store = WKWebsiteDataStore.default().httpCookieStore
         store.getAllCookies { cookies in
             for c in cookies where c.domain.contains(pf.domain) { store.delete(c) }
@@ -1371,6 +1445,7 @@ final class LoginModel: NSObject, ObservableObject, WKNavigationDelegate {
                     let str=mine.map{"\($0.name)=\($0.value)"}.joined(separator:"; ")
                     UserDefaults.standard.set(str,forKey:"cookie_\(self.platform.name)")
                     UserDefaults.standard.set(true,forKey:"login_\(self.platform.name)")
+                    AccountAvatar.markLoggedIn(self.platform.name)
                     self.msg="已检测到登录，cookie 已存本地（\(mine.count) 个）。点完成返回。"
                 } else if !auto{
                     self.msg="还没检测到登录 cookie。请先在页面里完成登录，再点「检测登录状态」。"
@@ -1758,6 +1833,45 @@ struct PlaylistInfo: Identifiable, Hashable {
 enum PlatformAPI {
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
     static func cookie(_ platform: String) -> String { UserDefaults.standard.string(forKey: "cookie_\(platform)") ?? "" }
+    // 递归找头像字段（各平台字段名不一：avatarUrl/avatar_url/url_avatar{urls}/pic/imgurl…）
+    static func findAvatar(_ v: Any?) -> String {
+        if let d = v as? [String: Any] {
+            for k in ["avatarUrl", "avatar_url", "avatar", "head_img", "headImg", "pic", "imgurl", "img_url"] {
+                let u = str(d[k])
+                if u.hasPrefix("http") { return u }
+                if let sub = d[k] as? [String: Any], let urls = sub["urls"] as? [String],
+                   let first = urls.first, first.hasPrefix("http") { return first }
+            }
+            for k in ["profile", "my_info", "data", "user", "userinfo", "user_info"] {
+                let u = findAvatar(d[k])
+                if !u.isEmpty { return u }
+            }
+        }
+        return ""
+    }
+    // 拉登录平台账号头像 URL，拉不到返回空（不造假）
+    static func fetchAvatar(_ platform: String) async -> String {
+        let c = cookie(platform)
+        if c.isEmpty { return "" }
+        switch platform {
+        case "网易云":
+            let obj = try? await http("https://music.163.com/api/nuser/account/get", cookie: c, referer: "https://music.163.com/")
+            return findAvatar(obj)
+        case "QQ音乐":
+            let uin = qqUin(c)
+            if uin.count >= 5 { return "https://q1.qlogo.cn/g?b=qq&nk=\(uin)&s=100" }
+            return ""
+        case "酷狗":
+            let cred = kgCreds(c)
+            if cred.userid.isEmpty || cred.token.isEmpty { return "" }
+            let obj = try? await kgGateway("/v3/get_my_info", c,
+                ["userid": cred.userid, "token": cred.token], plat: false, router: "user.service.kugou.com")
+            return findAvatar(obj)
+        default:
+            let obj = try? await sodaHTTP("https://api.qishui.com/luna/pc/me?\(sodaParams())", c)
+            return findAvatar(obj)
+        }
+    }
     static func dict(_ cookie: String) -> [String: String] {
         var out: [String: String] = [:]
         for part in cookie.split(separator: ";") {
@@ -1938,7 +2052,7 @@ enum PlatformAPI {
     static func md5(_ s: String) -> String {
         Insecure.MD5.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
     }
-    static func kgGateway(_ path: String, _ c: String, _ bodyObj: [String: Any], plat: Bool) async throws -> [String: Any] {
+    static func kgGateway(_ path: String, _ c: String, _ bodyObj: [String: Any], plat: Bool, router: String = "cloudlist.service.kugou.com") async throws -> [String: Any] {
         let cred = kgCreds(c)
         let body = (try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])) ?? Data()
         let bodyStr = String(data: body, encoding: .utf8) ?? ""
@@ -1954,7 +2068,7 @@ enum PlatformAPI {
         return try await http("https://gateway.kugou.com\(path)?\(qs)", cookie: c,
                               ua: "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi",
                               method: "POST", body: body,
-                              headers: ["Content-Type": "application/json", "x-router": "cloudlist.service.kugou.com",
+                              headers: ["Content-Type": "application/json", "x-router": router,
                                         "dfid": cred.dfid, "clienttime": ts, "mid": cred.mid,
                                         "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1",
                                         "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F"])
