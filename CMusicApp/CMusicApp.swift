@@ -81,7 +81,7 @@ struct MeshBG: View {
         ZStack{
             hex(colors.first ?? "312E81").ignoresSafeArea()
             ForEach(Array(colors.enumerated()),id:\.offset){ i,c in
-                Circle().fill(hex(c)).frame(width:420,height:420).blur(radius:110).opacity(0.75)
+                Circle().fill(hex(c)).frame(width:340,height:340).blur(radius:90).opacity(0.75)
                     .offset(x: phase ? CGFloat(i*90-90) : CGFloat(90-i*90), y: phase ? CGFloat(i*70-120) : CGFloat(120-i*70))
             }
         }.ignoresSafeArea()
@@ -94,13 +94,14 @@ struct MeshBG: View {
 struct Vinyl: View {
     var song:Song; var playing:Bool
     @State private var angle:Double=0
+    var d:CGFloat{ min(UIScreen.main.bounds.width*0.68,272) }
     var body: some View {
         ZStack{
-            Circle().fill(Color.black.opacity(0.92)).frame(width:290,height:290)
-                .shadow(color:hex(song.colors.first ?? "7C3AED").opacity(0.65),radius:playing ? 42:14,y:18)
-            ForEach(0..<7,id:\.self){i in Circle().stroke(Color.white.opacity(0.08),lineWidth:1).frame(width:CGFloat(270-i*22),height:CGFloat(270-i*22))}
-            Circle().fill(LinearGradient(colors:song.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(width:118,height:118)
-            Circle().fill(Color.white).frame(width:18,height:18)
+            Circle().fill(Color.black.opacity(0.92)).frame(width:d,height:d)
+                .shadow(color:hex(song.colors.first ?? "7C3AED").opacity(0.65),radius:playing ? 36:12,y:16)
+            ForEach(0..<7,id:\.self){i in Circle().stroke(Color.white.opacity(0.08),lineWidth:1).frame(width:d*CGFloat(0.93-Double(i)*0.075),height:d*CGFloat(0.93-Double(i)*0.075))}
+            Circle().fill(LinearGradient(colors:song.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(width:d*0.41,height:d*0.41)
+            Circle().fill(Color.white).frame(width:14,height:14)
         }
         .rotationEffect(.degrees(angle))
         .scaleEffect(playing ? 1 : 0.85)
@@ -110,9 +111,9 @@ struct Vinyl: View {
             else { withAnimation(.easeOut(duration:0.4)){ angle=angle } }
         }
         .overlay(alignment:.topTrailing){
-            Capsule().fill(Color.white.opacity(0.85)).frame(width:5,height:120)
+            Capsule().fill(Color.white.opacity(0.85)).frame(width:4,height:d*0.42)
                 .rotationEffect(.degrees(playing ? 24 : 8),anchor:.top)
-                .offset(x:-18,y:-26)
+                .offset(x:-14,y:-20)
                 .animation(.spring(response:0.6,dampingFraction:0.7),value:playing)
         }
     }
@@ -127,20 +128,20 @@ struct ContentView: View {
     var body: some View {
         ZStack{
             MeshBG(colors:p.song.colors)
-            VStack(spacing:14){
+            VStack(spacing:10){
                 HStack{ Spacer()
-                    VStack(spacing:12){
+                    VStack(spacing:10){
                         iconBtn("person"){sheet = .account}
                         iconBtn("magnifyingglass"){sheet = .search}
                         iconBtn("opticaldisc"){sheet = .library}
                         iconBtn("gearshape"){sheet = .settings}
                     }
-                }.padding(.horizontal,18)
+                }.padding(.horizontal,16).padding(.top,6)
                 Vinyl(song:p.song,playing:p.playing)
                 VStack(spacing:5){
-                    Text(p.song.title).font(.system(size:34,weight:.bold)).foregroundStyle(.white)
-                    Text("\(p.song.artist) · \(p.song.album)").foregroundStyle(.white.opacity(0.75))
-                    HStack(spacing:7){ ForEach(p.song.colors,id:\.self){c in Circle().fill(hex(c)).frame(width:15,height:15)}
+                    Text(p.song.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
+                    Text("\(p.song.artist) · \(p.song.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
+                    HStack(spacing:7){ ForEach(p.song.colors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
                         Text("封面取色").font(.caption).foregroundStyle(.white.opacity(0.6)) }
                 }
                 LyricsView(song:p.song,progress:p.progress)
@@ -150,17 +151,17 @@ struct ContentView: View {
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                 }.padding(.horizontal,24)
                 HStack{
-                    Button{p.toggleFav(p.song)}label:{Image(systemName:p.favorites.contains(p.song.id) ? "heart.fill":"heart").font(.title3).foregroundStyle(.white)}
+                    Button{p.toggleFav(p.song)}label:{Image(systemName:p.favorites.contains(p.song.id) ? "heart.fill":"heart").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}
                         .buttonStyle(SpringButton())
                     Spacer()
-                    HStack(spacing:34){
-                        Button{p.prev()}label:{Image(systemName:"backward.fill").font(.title).foregroundStyle(.white)}.buttonStyle(SpringButton())
-                        Button{p.toggle()}label:{Image(systemName:p.playing ? "pause.circle.fill":"play.circle.fill").font(.system(size:66)).foregroundStyle(.white)}.buttonStyle(SpringButton())
-                        Button{p.next()}label:{Image(systemName:"forward.fill").font(.title).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                    HStack(spacing:28){
+                        Button{p.prev()}label:{Image(systemName:"backward.fill").font(.system(size:26)).frame(width:44,height:44).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                        Button{p.toggle()}label:{Image(systemName:p.playing ? "pause.circle.fill":"play.circle.fill").font(.system(size:64)).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                        Button{p.next()}label:{Image(systemName:"forward.fill").font(.system(size:26)).frame(width:44,height:44).foregroundStyle(.white)}.buttonStyle(SpringButton())
                     }
                     Spacer()
-                    Button{sheet = .queue}label:{Image(systemName:"list.bullet").font(.title3).foregroundStyle(.white)}.buttonStyle(SpringButton())
-                }.padding(.horizontal,30).padding(.bottom,18)
+                    Button{sheet = .queue}label:{Image(systemName:"list.bullet").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                }.padding(.horizontal,24).padding(.bottom,10)
             }
         }
         .sheet(item:$sheet){ s in
@@ -177,8 +178,8 @@ struct ContentView: View {
     }
     func fmt(_ t:Double)->String{ String(format:"%d:%02d",Int(t)/60,Int(t)%60) }
     func iconBtn(_ name:String,action:@escaping ()->Void)->some View{
-        Button(action:action){ Image(systemName:name).font(.title3).foregroundStyle(.white)
-            .frame(width:46,height:46).background(.white.opacity(0.16),in:Circle()) }
+        Button(action:action){ Image(systemName:name).font(.system(size:17)).foregroundStyle(.white)
+            .frame(width:40,height:40).background(.white.opacity(0.16),in:Circle()) }
         .buttonStyle(SpringButton())
     }
 }
@@ -187,9 +188,9 @@ struct LyricsView: View {
     var song:Song; var progress:Double
     var body: some View {
         let cur=min(song.lyrics.count-1,Int(progress*Double(song.lyrics.count)))
-        VStack(alignment:.leading,spacing:10){
+        VStack(alignment:.leading,spacing:8){
             ForEach(Array(song.lyrics.enumerated()),id:\.offset){ i,line in
-                Text(line).font(.system(size:i==cur ? 27:22,weight:.bold))
+                Text(line).font(.system(size:i==cur ? 24:19,weight:.bold))
                     .foregroundStyle(.white.opacity(i==cur ? 1:0.45))
                     .blur(radius:i==cur ? 0:1.2)
                     .shadow(color:i==cur ? .white.opacity(0.6):.clear,radius:8)
