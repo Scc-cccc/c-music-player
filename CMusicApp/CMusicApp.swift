@@ -129,14 +129,7 @@ struct ContentView: View {
         ZStack{
             MeshBG(colors:p.song.colors)
             VStack(spacing:10){
-                HStack{ Spacer()
-                    VStack(spacing:10){
-                        iconBtn("person"){sheet = .account}
-                        iconBtn("magnifyingglass"){sheet = .search}
-                        iconBtn("opticaldisc"){sheet = .library}
-                        iconBtn("gearshape"){sheet = .settings}
-                    }
-                }.padding(.horizontal,16).padding(.top,6)
+                Spacer().frame(height:26)
                 Vinyl(song:p.song,playing:p.playing)
                 VStack(spacing:5){
                     Text(p.song.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
@@ -163,6 +156,13 @@ struct ContentView: View {
                     Button{sheet = .queue}label:{Image(systemName:"list.bullet").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}.buttonStyle(SpringButton())
                 }.padding(.horizontal,24).padding(.bottom,10)
             }
+            VStack(spacing:10){
+                iconBtn("person"){sheet = .account}
+                iconBtn("magnifyingglass"){sheet = .search}
+                iconBtn("opticaldisc"){sheet = .library}
+                iconBtn("gearshape"){sheet = .settings}
+            }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
+            .padding(.trailing,16).padding(.top,6)
         }
         .sheet(item:$sheet){ s in
             switch s{
