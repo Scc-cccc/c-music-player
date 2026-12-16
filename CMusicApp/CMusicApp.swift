@@ -166,11 +166,17 @@ func hex(_ s:String)->Color{
     init() { refreshStats(); enforceLimit() }
     func setEnabled(_ on: Bool) {
         enabled = on
-        UserDefaults.standard.set(on, forKey: "cacheEnabled")
+        applyEnabled()
+    }
+    func applyEnabled() {
+        UserDefaults.standard.set(enabled, forKey: "cacheEnabled")
     }
     func setLimitMB(_ mb: Int) {
         limitMB = mb
-        UserDefaults.standard.set(mb, forKey: "cacheLimitMB")
+        applyLimitMB()
+    }
+    func applyLimitMB() {
+        UserDefaults.standard.set(limitMB, forKey: "cacheLimitMB")
         enforceLimit()
     }
     static func limitLabel(_ mb: Int) -> String {
@@ -555,12 +561,24 @@ final class EQTapContext {
     }
 }
 
+// 播放进度单独发布：以前 progress 和听歌时长挂在 Player 上每 0.1 秒发布，
+// 所有观察 Player 的页面（设置/待放/歌单/主页）被迫 10fps 整页重绘，
+// Form 里的开关/Picker/Menu 点按中途被重绘打断，表现为切换要点好几次才生效。
+// 现在只有进度条和歌词两个小视图观察 clock，其余页面不再被进度刷新牵连。
+@MainActor final class PlaybackClock: ObservableObject {
+    @Published var progress: Double = 0
+}
+
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
     @Published var queue: [Song] = []
     @Published var index = 0
     @Published var playing = false
-    @Published var progress: Double = 0
+    let clock = PlaybackClock()
+    var progress: Double {
+        get { clock.progress }
+        set { clock.progress = newValue }
+    }
     @Published var msg = ""
     @Published var coverColors: [String] = []
     @Published var lyricLines: [LyricLine] = []
@@ -594,7 +612,7 @@ final class EQTapContext {
     // 模式和文件名存本地，重启保留；设置里可恢复默认）
     @Published var bgMode: String = UserDefaults.standard.string(forKey: "bgMode") ?? "default"
     @Published var bgFileName: String = UserDefaults.standard.string(forKey: "bgFileName") ?? ""
-    // 自定义背景调节：模糊 0-30、亮度 -0.5..0.5（负 = 变暗）、缩放 1-2.5、
+    // 自定义背景调节：模糊 0-60、亮度 -1..1（负 = 变暗）、缩放 0.5-4、
     // 位置偏移（pt）。设置里滑杆实时预览，存本地重启保留。
     @Published var bgBlur: Double = UserDefaults.standard.double(forKey: "bgBlur")
     @Published var bgBrightness: Double = UserDefaults.standard.double(forKey: "bgBrightness")
@@ -619,7 +637,8 @@ final class EQTapContext {
                  width: 0.6, reverb: 0.38, decay: 0.88),
     ]
     // 累计听歌时长（秒）：本地统计真出声的播放时间，账户页置顶显示
-    @Published var totalListenSec: Double = UserDefaults.standard.double(forKey: "totalListenSec")
+    var totalListenSec: Double = UserDefaults.standard.double(forKey: "totalListenSec")
+    @Published var totalListenDisplay: Double = UserDefaults.standard.double(forKey: "totalListenSec")
     private var lastTickAt: Date? = nil
     private var unsavedListenSec: Double = 0
     private var lastWidgetKey = ""
@@ -693,7 +712,10 @@ final class EQTapContext {
     }
     func setMixWithOthers(_ on: Bool) {
         mixWithOthers = on
-        UserDefaults.standard.set(on, forKey: "mixWithOthers")
+        applyMixWithOthers()
+    }
+    func applyMixWithOthers() {
+        UserDefaults.standard.set(mixWithOthers, forKey: "mixWithOthers")
         // 立即生效：播放中直接换类别并重新激活；没播放先停用会话再换类别，
         // 不抢正在播的其他应用，下次播放按新设置走
         if playing {
@@ -706,13 +728,19 @@ final class EQTapContext {
     }
     func setCrossfade(_ sec: Int) {
         crossfadeSec = min(8, max(0, sec))
+        applyCrossfade()
+    }
+    func applyCrossfade() {
         UserDefaults.standard.set(crossfadeSec, forKey: "crossfadeSec")
         if crossfadeSec == 0 { finishFade() }
     }
     func setQuality(_ q: String) {
         guard Self.qualityOptions.contains(where: { $0.id == q }) else { return }
         quality = q
-        UserDefaults.standard.set(q, forKey: "audioQuality")
+        applyQuality()
+    }
+    func applyQuality() {
+        UserDefaults.standard.set(quality, forKey: "audioQuality")
         // 已解析的链接是旧音质，清掉让下次播放按新音质重新解析（缓存也按音质分开存）；
         // 正在播的这首不打断，暂停后恢复仍走已加载的播放器同位置继续
         for i in queue.indices { queue[i].url = nil }
@@ -720,13 +748,16 @@ final class EQTapContext {
     // 音效开关/预设：只改共享增益表，正在播的歌立即生效，不重建播放器
     func setEQEnabled(_ on: Bool) {
         eqEnabled = on
-        UserDefaults.standard.set(on, forKey: "eqEnabled")
-        applyEQ()
+        applyEQSettings()
     }
     func setEQPreset(_ id: String) {
         guard Self.eqPresets.contains(where: { $0.id == id }) else { return }
         eqPreset = id
-        UserDefaults.standard.set(id, forKey: "eqPreset")
+        applyEQSettings()
+    }
+    func applyEQSettings() {
+        UserDefaults.standard.set(eqEnabled, forKey: "eqEnabled")
+        UserDefaults.standard.set(eqPreset, forKey: "eqPreset")
         applyEQ()
     }
     private func applyEQ() {
@@ -749,15 +780,21 @@ final class EQTapContext {
     }
     func setDesktopLyrics(_ on: Bool) {
         desktopLyrics = on
-        UserDefaults.standard.set(on, forKey: "desktopLyrics")
+        applyDesktopLyrics()
+    }
+    func applyDesktopLyrics() {
+        UserDefaults.standard.set(desktopLyrics, forKey: "desktopLyrics")
         lastWidgetKey = ""
         writeWidgetSnapshot(force: true)
     }
     // 悬浮歌词开关：切换立即同步灵动岛/锁屏（关掉马上清歌词，开了马上恢复当前句）
     func setFloatingLyrics(_ on: Bool) {
         floatingLyrics = on
-        UserDefaults.standard.set(on, forKey: "floatingLyrics")
-        if !on { lyricTask?.cancel(); lyricTask = nil }
+        applyFloatingLyrics()
+    }
+    func applyFloatingLyrics() {
+        UserDefaults.standard.set(floatingLyrics, forKey: "floatingLyrics")
+        if !floatingLyrics { lyricTask?.cancel(); lyricTask = nil }
         syncLiveActivity()
     }
     static var bgDir: URL {
@@ -822,23 +859,23 @@ final class EQTapContext {
     }
     // 背景调节 setters：夹范围 + 存本地，滑杆拖动实时生效（主页和设置预览同源）
     func setBgBlur(_ v: Double) {
-        bgBlur = min(30, max(0, v))
+        bgBlur = min(60, max(0, v))
         UserDefaults.standard.set(bgBlur, forKey: "bgBlur")
     }
     func setBgBrightness(_ v: Double) {
-        bgBrightness = min(0.5, max(-0.5, v))
+        bgBrightness = min(1, max(-1, v))
         UserDefaults.standard.set(bgBrightness, forKey: "bgBrightness")
     }
     func setBgScale(_ v: Double) {
-        bgScale = min(2.5, max(1, v))
+        bgScale = min(4, max(0.5, v))
         UserDefaults.standard.set(bgScale, forKey: "bgScale")
     }
     func setBgOffsetX(_ v: Double) {
-        bgOffsetX = min(200, max(-200, v))
+        bgOffsetX = min(400, max(-400, v))
         UserDefaults.standard.set(bgOffsetX, forKey: "bgOffsetX")
     }
     func setBgOffsetY(_ v: Double) {
-        bgOffsetY = min(300, max(-300, v))
+        bgOffsetY = min(600, max(-600, v))
         UserDefaults.standard.set(bgOffsetY, forKey: "bgOffsetY")
     }
     func resetBgAdjust() {
@@ -1558,6 +1595,7 @@ final class EQTapContext {
                     if s.unsavedListenSec >= 5 {
                         s.unsavedListenSec = 0
                         UserDefaults.standard.set(s.totalListenSec, forKey: "totalListenSec")
+                        s.totalListenDisplay = s.totalListenSec
                     }
                 }
                 s.lastTickAt = tickNow
@@ -2097,14 +2135,39 @@ struct PickedMovie: Transferable {
 enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,favorites
     var id:Int{hashValue} }
 
+// 波浪进度条 + 时间：单独观察 clock，进度刷新只重绘这一小块，
+// 不再牵连主页和各 sheet 整页重绘（切换要点几次的根源）
+struct ProgressSection: View {
+    @ObservedObject var p: Player
+    @ObservedObject var clock: PlaybackClock
+    @State private var scrubProgress: Double? = nil
+    var body: some View {
+        VStack(spacing: 8) {
+            WaveProgress(progress: scrubProgress ?? clock.progress, seedText: (p.song ?? emptySong).id) { frac, ended in
+                if ended {
+                    scrubProgress = nil
+                    p.seek(frac)
+                } else {
+                    scrubProgress = frac
+                }
+            }
+            HStack {
+                Text(fmt((scrubProgress ?? clock.progress) * p.duration)).frame(width: 46, alignment: .leading)
+                Spacer()
+                Text(fmt(p.duration)).frame(width: 46, alignment: .trailing)
+            }
+            .font(.caption).foregroundStyle(.white.opacity(0.7))
+        }
+    }
+    func fmt(_ t: Double) -> String { String(format: "%d:%02d", Int(t) / 60, Int(t) % 60) }
+}
+
 struct ContentView: View {
     @StateObject var p=Player.shared
     @AppStorage("currentAvatarURL") private var avatarURL = ""
     @State private var sheet:Sheet?
     // 歌词放大模式：点歌名进入，歌词放大占主要区域、黑胶缩小上移；下滑恢复
     @State private var lyricZoom = false
-    // 波浪进度条拖动预览位置（松手才 seek，时间标签跟着预览走）
-    @State private var scrubProgress: Double? = nil
     var body: some View {
         ZStack{
             let cur = p.song ?? emptySong
@@ -2134,7 +2197,7 @@ struct ContentView: View {
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1).minimumScaleFactor(0.8).frame(height:20)
                 }
-                LyricsView(p:p, expanded: lyricZoom)
+                LyricsView(p: p, clock: p.clock, expanded: lyricZoom)
                     .overlay(alignment:.bottom){
                         if !p.msg.isEmpty{
                             Text(p.msg).font(.caption).foregroundStyle(.white)
@@ -2146,16 +2209,7 @@ struct ContentView: View {
                         }
                     }
                 VStack(spacing:8){
-                    WaveProgress(progress: scrubProgress ?? p.progress, seedText: cur.id) { frac, ended in
-                        if ended {
-                            scrubProgress = nil
-                            p.seek(frac)
-                        } else {
-                            scrubProgress = frac
-                        }
-                    }
-                    HStack{ Text(fmt((scrubProgress ?? p.progress) * p.duration)).frame(width:46,alignment:.leading); Spacer(); Text(fmt(p.duration)).frame(width:46,alignment:.trailing) }
-                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                    ProgressSection(p: p, clock: p.clock)
                     HStack{
                         Button{ p.cycleRepeat() }label:{
                             HStack(spacing:4){
@@ -2307,11 +2361,12 @@ enum LyricsAPI {
 
 struct LyricsView: View {
     @ObservedObject var p: Player
+    @ObservedObject var clock: PlaybackClock
     var expanded: Bool = false
     @State private var manualUntil = Date.distantPast
     private var boxHeight: CGFloat { expanded ? max(330, UIScreen.main.bounds.height * 0.44) : 156 }
     var body: some View {
-        let now = p.progress * p.duration
+        let now = clock.progress * p.duration
         let lines = p.lyricLines
         let cur = lines.lastIndex(where: { $0.time <= now }) ?? -1
         Group {
@@ -3092,7 +3147,7 @@ struct AccountView: View {
                         Image(systemName: "clock.fill").foregroundStyle(.green)
                         Text("累计听歌时长").foregroundStyle(.white)
                         Spacer()
-                        Text(Player.listenTimeText(player.totalListenSec))
+                        Text(Player.listenTimeText(player.totalListenDisplay))
                             .font(.system(size: 17, weight: .semibold)).foregroundStyle(.green)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 14)
@@ -3491,37 +3546,47 @@ struct SettingsView: View {
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
                 }
                 Section("播放"){
-                    Toggle("允许和其他应用同时播放",isOn:Binding(get:{ p.mixWithOthers },set:{ p.setMixWithOthers($0) }))
+                    Toggle("允许和其他应用同时播放", isOn: $p.mixWithOthers)
+                        .onChange(of: p.mixWithOthers) { _, _ in p.applyMixWithOthers() }
                     Text("开着时 C Music 和其他应用的声音一起播，互不打断；关掉时播放会暂停其他应用。切换立即生效。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Picker("歌曲切换过渡", selection: Binding(get: { p.crossfadeSec }, set: { p.setCrossfade($0) })) {
+                    Picker("歌曲切换过渡", selection: $p.crossfadeSec) {
                         Text("关").tag(0)
                         ForEach(1...8, id: \.self) { sec in
                             Text("\(sec) 秒").tag(sec)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .onChange(of: p.crossfadeSec) { _, _ in p.applyCrossfade() }
                     Text("切歌时上一首淡出、下一首淡入，重叠过渡。关掉就是直接切。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Picker("音质", selection: Binding(get: { p.quality }, set: { p.setQuality($0) })) {
+                    Picker("音质", selection: $p.quality) {
                         ForEach(Player.qualityOptions, id: \.id) { opt in
                             Text(opt.label).tag(opt.id)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .onChange(of: p.quality) { _, _ in p.applyQuality() }
                     Text("按所选音质解析播放链接，所选音质拿不到时自动降级到能播的音质。正在播的歌不打断，下一首起生效；缓存按音质分开存。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("音效", isOn: Binding(get: { p.eqEnabled }, set: { p.setEQEnabled($0) }))
-                    Picker("音效预设", selection: Binding(get: { p.eqPreset }, set: { p.setEQPreset($0) })) {
+                    Toggle("音效", isOn: $p.eqEnabled)
+                        .onChange(of: p.eqEnabled) { _, _ in p.applyEQSettings() }
+                    Picker("音效预设", selection: $p.eqPreset) {
                         ForEach(Player.eqPresets, id: \.id) { preset in
                             Text(preset.label).tag(preset.id)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .onChange(of: p.eqPreset) { _, _ in p.applyEQSettings() }
                     .disabled(!p.eqEnabled)
                     Text("均衡器预设（原声/流行/摇滚/爵士/古典/低音增强/人声/电子），切换立即生效，正在播的歌不用重播。原声为平直不调整；增强档位会自动略降整体音量防破音。关掉音效就是原声。全景环绕/HIFI现场/演唱会现场是在均衡基础上加立体声展宽和模拟混响的声场效果，不是真环绕声道，戴耳机听更明显。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("桌面歌词", isOn: Binding(get: { p.desktopLyrics }, set: { p.setDesktopLyrics($0) }))
+                    Toggle("桌面歌词", isOn: $p.desktopLyrics)
+                        .onChange(of: p.desktopLyrics) { _, _ in p.applyDesktopLyrics() }
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("悬浮歌词（灵动岛/锁屏）", isOn: Binding(get: { p.floatingLyrics }, set: { p.setFloatingLyrics($0) }))
+                    Toggle("悬浮歌词（灵动岛/锁屏）", isOn: $p.floatingLyrics)
+                        .onChange(of: p.floatingLyrics) { _, _ in p.applyFloatingLyrics() }
                     Text("退出 App 后在灵动岛和锁屏显示实时歌词（长按灵动岛展开看当前句）。iOS 不允许第三方 App 在其他 App 上方悬浮窗，灵动岛/锁屏就是系统给的悬浮位置。关掉后灵动岛/锁屏只显示歌名歌手和播放按钮。需要在系统设置里允许 C Music 的实时活动。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -3531,54 +3596,58 @@ struct SettingsView: View {
                         Text(p.bgMode == "image" ? "自定义图片" : (p.bgMode == "video" ? "自定义视频" : "默认（封面取色）"))
                             .foregroundStyle(.secondary)
                     }
-                    // 实时预览：图片/视频都显示，调节滑杆拖动时这里同步变
-                    // （位置偏移在小预览里按比例缩小显示，实际效果以主页为准）
+                    // 实时预览：和主页同比例（手机屏宽高比）同裁剪，偏移/模糊按
+                    // 预览宽与屏宽的比例等比缩小，预览看到的就是主页效果
                     if p.bgMode != "default" {
-                        // 预览同样钉死尺寸裁剪，别让图片把 Form 行撑宽
-                        GeometryReader { geo in
-                            ZStack {
-                                Color.black
-                                Group {
-                                    if p.bgMode == "video", let url = p.bgURL {
-                                        VideoBGView(url: url)
-                                    } else if let bgThumb = bgThumb {
-                                        Image(uiImage: bgThumb).resizable().scaledToFill()
-                                    }
+                        let screen = UIScreen.main.bounds.size
+                        let pw: CGFloat = 170
+                        let ph = pw * screen.height / screen.width
+                        let unit = pw / screen.width
+                        ZStack {
+                            Color.black
+                            Group {
+                                if p.bgMode == "video", let url = p.bgURL {
+                                    VideoBGView(url: url)
+                                } else if let bgThumb = bgThumb {
+                                    Image(uiImage: bgThumb).resizable().scaledToFill()
                                 }
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .scaleEffect(p.bgScale * (1 + p.bgBlur / 160))
-                                .offset(x: p.bgOffsetX * 0.35, y: p.bgOffsetY * 0.35)
-                                .blur(radius: p.bgBlur * 0.6)
-                                .brightness(p.bgBrightness)
                             }
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
+                            .frame(width: pw, height: ph)
+                            .scaleEffect(p.bgScale * (1 + p.bgBlur / 160))
+                            .offset(x: p.bgOffsetX * unit, y: p.bgOffsetY * unit)
+                            .blur(radius: p.bgBlur * unit)
+                            .brightness(p.bgBrightness)
+                            LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.18), .black.opacity(0.42)],
+                                           startPoint: .top, endPoint: .bottom)
                         }
-                        .frame(height: 160).clipShape(RoundedRectangle(cornerRadius: 12))
+                        .frame(width: pw, height: ph)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .frame(maxWidth: .infinity)
                         HStack {
                             Text("模糊").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }), in: 0...30)
+                            Slider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }), in: 0...60)
                             Text("\(Int(p.bgBlur))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("亮度").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgBrightness }, set: { p.setBgBrightness($0) }), in: -0.5...0.5)
+                            Slider(value: Binding(get: { p.bgBrightness }, set: { p.setBgBrightness($0) }), in: -1...1)
                             Text(p.bgBrightness >= 0 ? "+\(Int(p.bgBrightness * 100))" : "\(Int(p.bgBrightness * 100))")
                                 .frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("缩放").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }), in: 1...2.5)
+                            Slider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }), in: 0.5...4)
                             Text(String(format: "%.2fx", p.bgScale)).frame(width: 44).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("左右位置").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }), in: -200...200)
+                            Slider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }), in: -400...400)
                             Text("\(Int(p.bgOffsetX))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("上下位置").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }), in: -300...300)
+                            Slider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }), in: -600...600)
                             Text("\(Int(p.bgOffsetY))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         Button("重置调节") {
@@ -3602,12 +3671,15 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
-                    Toggle("缓存播放过的歌曲",isOn:Binding(get:{ cache.enabled },set:{ cache.setEnabled($0) }))
-                    Picker("缓存上限", selection: Binding(get: { cache.limitMB }, set: { cache.setLimitMB($0) })) {
+                    Toggle("缓存播放过的歌曲", isOn: $cache.enabled)
+                        .onChange(of: cache.enabled) { _, _ in cache.applyEnabled() }
+                    Picker("缓存上限", selection: $cache.limitMB) {
                         ForEach(SongCache.limitOptions, id: \.self) { mb in
                             Text(SongCache.limitLabel(mb)).tag(mb)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .onChange(of: cache.limitMB) { _, _ in cache.applyLimitMB() }
                     HStack{ Text("已缓存"); Spacer(); Text("\(cache.songCount) 首 · \(cache.sizeText)").foregroundStyle(.secondary) }
                     Button("清理缓存",role:.destructive){ Haptics.tap(); cache.clear() }.disabled(cache.songCount == 0)
                     Text("下次播同一首直接走本地缓存，不用重新解析。超过上限自动删最久没播的。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
