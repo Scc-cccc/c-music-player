@@ -53,10 +53,10 @@ func hex(_ s:String)->Color{
 
 // 歌曲缓存：播放过的歌曲下载到本地（Caches/songcache），下次播同一首直接走本地文件，
 // 不再走音源解析/流式。设置里可开关、看占用、调上限、一键清理。关掉后不读不写，已缓存文件保留。
-// 上限默认不限（0），可选 200MB/500MB/1GB/2GB；超限自动删最久没播的（播放命中会刷新文件时间）
+// 上限默认不限（0），可选 200MB/500MB/1GB/2GB/5GB/8GB/10GB；超限自动删最久没播的（播放命中会刷新文件时间）
 @MainActor final class SongCache: ObservableObject {
     static let shared = SongCache()
-    static let limitOptions: [Int] = [200, 500, 1024, 2048, 0]
+    static let limitOptions: [Int] = [200, 500, 1024, 2048, 5120, 8192, 10240, 0]
     @Published var enabled: Bool = UserDefaults.standard.object(forKey: "cacheEnabled") as? Bool ?? true
     @Published var limitMB: Int = UserDefaults.standard.integer(forKey: "cacheLimitMB")
     @Published var totalBytes: Int64 = 0
