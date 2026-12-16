@@ -6,6 +6,7 @@ import JavaScriptCore
 import WebKit
 import CryptoKit
 import CoreImage.CIFilterBuiltins
+import WidgetKit
 
 struct Song: Identifiable, Codable, Hashable {
     var id: String; var title: String; var artist: String; var album: String
@@ -293,6 +294,15 @@ func hex(_ s:String)->Color{
     @Published var crossfadeSec: Int = UserDefaults.standard.object(forKey: "crossfadeSec") as? Int ?? 3
     // 音质：128k 标准 / 320k 高 / flac 无损，默认 320k，设置里改；解析失败自动降级
     @Published var quality: String = UserDefaults.standard.string(forKey: "audioQuality") ?? "320k"
+    // 桌面歌词小组件（主屏幕/锁屏 WidgetKit），默认开，设置里可关，状态保存
+    @Published var desktopLyrics: Bool = UserDefaults.standard.object(forKey: "desktopLyrics") as? Bool ?? true
+    // 累计听歌时长（秒）：本地统计真出声的播放时间，账户页置顶显示
+    @Published var totalListenSec: Double = UserDefaults.standard.double(forKey: "totalListenSec")
+    private var lastTickAt: Date? = nil
+    private var unsavedListenSec: Double = 0
+    private var lastWidgetKey = ""
+    private var lastWidgetBaseDate: Double = 0
+    private var lastWidgetBasePlayhead: Double = 0
     struct QualityOption: Identifiable { let id: String; let label: String }
     static let qualityOptions: [QualityOption] = [
         QualityOption(id: "128k", label: "标准 128k"),
@@ -377,6 +387,49 @@ func hex(_ s:String)->Color{
         // 已解析的链接是旧音质，清掉让下次播放按新音质重新解析（缓存也按音质分开存）；
         // 正在播的这首不打断，暂停后恢复仍走已加载的播放器同位置继续
         for i in queue.indices { queue[i].url = nil }
+    }
+    func setDesktopLyrics(_ on: Bool) {
+        desktopLyrics = on
+        UserDefaults.standard.set(on, forKey: "desktopLyrics")
+        lastWidgetKey = ""
+        writeWidgetSnapshot(force: true)
+    }
+    static func listenTimeText(_ sec: Double) -> String {
+        let total = Int(sec)
+        if total < 60 { return "\(total) 秒" }
+        if total < 3600 { return "\(total / 60) 分钟" }
+        return "\(total / 3600) 小时 \(total % 3600 / 60) 分钟"
+    }
+    // 桌面歌词：把当前歌 + 整首歌词时间轴写进 App Group 共享区，小组件按句首时间
+    // 预排 timeline 逐句更新。系统对小组件刷新次数有限制，靠预排做到逐句实时；
+    // 切歌/暂停/拖进度/歌词加载完时由 syncLiveActivity 顺带重写并 reload。
+    func writeWidgetSnapshot(force: Bool = false) {
+        let suite = UserDefaults(suiteName: "group.com.az.cmusic.player")
+        guard desktopLyrics, let cur = song else {
+            suite?.removeObject(forKey: "widgetSnapshot")
+            if force { WidgetCenter.shared.reloadTimelines(ofKind: "CMusicLyricsWidget") }
+            return
+        }
+        let key = [cur.id, playing ? "1" : "0", String(lyricLines.count),
+                   coverColors.joined(separator: ",")].joined(separator: "|")
+        // 歌词逐句变化不重写（小组件已按时间轴预排）；只有切歌/暂停/恢复/
+        // 歌词加载完/拖进度（playhead 和预期差 >2.5 秒）才重写，省系统刷新额度
+        let expected = lastWidgetBasePlayhead
+            + (playing ? Date().timeIntervalSince1970 - lastWidgetBaseDate : 0)
+        if !force, key == lastWidgetKey, abs(playhead - expected) <= 2.5 { return }
+        lastWidgetKey = key
+        lastWidgetBaseDate = Date().timeIntervalSince1970
+        lastWidgetBasePlayhead = playhead
+        let snap: [String: Any] = [
+            "title": cur.title, "artist": cur.artist, "playing": playing,
+            "baseDate": Date().timeIntervalSince1970, "basePlayhead": playhead,
+            "duration": duration, "colors": coverColors.isEmpty ? cur.colors : coverColors,
+            "lines": lyricLines.map { ["t": $0.time, "x": $0.text] },
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: snap) {
+            suite?.set(data, forKey: "widgetSnapshot")
+        }
+        WidgetCenter.shared.reloadTimelines(ofKind: "CMusicLyricsWidget")
     }
     // 被其他软件打断（来电/其他播放器抢音频/耳机拔出）时，playing 必须跟着真停，
     // 所有播放按钮和灵动岛都读 playing，不许假装在播
@@ -1035,6 +1088,19 @@ func hex(_ s:String)->Color{
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
                 if av.rate > 0 { s.playerDidPlay = true; s.autoSkipCount = 0; s.interruptedSongId = "" }
+                // 累计听歌时长：只算真出声的时间，按两次 tick 的实际间隔累加
+                //（后台 tick 被系统拉长也能算准；间隔封顶 5 秒防挂起后误加）
+                let tickNow = Date()
+                if av.rate > 0, let last = s.lastTickAt {
+                    let delta = min(5, max(0, tickNow.timeIntervalSince(last)))
+                    s.totalListenSec += delta
+                    s.unsavedListenSec += delta
+                    if s.unsavedListenSec >= 5 {
+                        s.unsavedListenSec = 0
+                        UserDefaults.standard.set(s.totalListenSec, forKey: "totalListenSec")
+                    }
+                }
+                s.lastTickAt = tickNow
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
@@ -1148,6 +1214,7 @@ func hex(_ s:String)->Color{
     // lyricOverride：歌词句首前一小会儿预发下一句，抵消系统更新灵动岛的延迟，
     // 让岛上换句尽量和唱到那句同时（App 内歌词不受影响，仍按真实时间）
     func syncLiveActivity(lyricOverride: String? = nil, scheduleAfter: Double = 0) {
+        writeWidgetSnapshot()
         guard let cur = song else { endLiveActivity(); return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let now = playhead
@@ -1202,6 +1269,8 @@ func hex(_ s:String)->Color{
         }
     }
     func endLiveActivity() {
+        lastWidgetKey = ""
+        writeWidgetSnapshot(force: true)
         pendingActivityState = nil; activityUpdateTask?.cancel(); activityUpdateTask = nil
         lyricTask?.cancel(); lyricTask = nil
         if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
@@ -1756,6 +1825,46 @@ let platforms:[Platform]=[
     Platform(name:"汽水",url:"https://www.douyin.com/",domain:"douyin.com",loginCookies:["sessionid","sessionid_ss","sid_tt"],hint:"汽水用抖音账号，PC 版抖音页面右上角登录"),
 ]
 
+// 逐跳收集 Set-Cookie：跳转中间下发的登录 cookie 不丢，并带进下一跳
+final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate {
+    private var jar: [String: String] = [:]
+    private let lock = NSLock()
+    init(seed: String) { jar = PlatformAPI.dict(seed) }
+    var cookieString: String {
+        lock.lock(); defer { lock.unlock() }
+        return jar.filter { !$0.value.isEmpty }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+    func collect(headers: [String: String], url: URL) {
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        lock.lock()
+        for c in cookies where !c.value.isEmpty { jar[c.name] = c.value }
+        // HTTPCookie 解析多条合并 Set-Cookie 时可能丢字段，再从原始头兜底抓常见登录名
+        if let raw = headers["Set-Cookie"] ?? headers["set-cookie"] {
+            for name in ["MUSIC_U", "p_skey", "skey", "qqmusic_key", "qm_keyst",
+                         "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "qrsig"] where jar[name] == nil {
+                if let r = raw.range(of: name + "=") {
+                    let rest = raw[r.upperBound...]
+                    let val = rest.split(whereSeparator: { $0 == ";" || $0 == "," }).first.map(String.init) ?? ""
+                    if !val.isEmpty { jar[name] = val }
+                }
+            }
+        }
+        lock.unlock()
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        var headers: [String: String] = [:]
+        for (k, v) in response.allHeaderFields { headers["\(k)"] = "\(v)" }
+        if let url = response.url { collect(headers: headers, url: url) }
+        var next = request
+        let cs = cookieString
+        if !cs.isEmpty { next.setValue(cs, forHTTPHeaderField: "Cookie") }
+        completionHandler(next)
+    }
+}
+
 // MARK: - 扫码登录（官方二维码接口轮询；接不通的平台如实提示 + PC 网页登录兜底）
 @MainActor final class QRLoginModel: ObservableObject {
     @Published var qrImage: UIImage?
@@ -1763,12 +1872,38 @@ let platforms:[Platform]=[
     @Published var done = false
     var platform: Platform
     private var pollTask: Task<Void, Never>?
+    // 轮询代次：切平台/刷新后旧轮询的迟到结果不许覆盖新页面状态、
+    // 更不许把 cookie 存到切过去的平台名下
+    private var generation = 0
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     init(_ pf: Platform) { platform = pf }
-    func stop() { pollTask?.cancel(); pollTask = nil }
+    func stop() {
+        generation += 1
+        pollTask?.cancel(); pollTask = nil
+        endBackground()
+    }
     func start(_ pf: Platform) {
         stop(); platform = pf; qrImage = nil; done = false; status = "二维码加载中…"
-        pollTask = Task { await run() }
+        let gen = generation
+        // 扫码要切到平台 App 确认，C Music 进后台会被系统挂起、轮询停摆，
+        // 确认完回来状态还停在等待/已扫码，看起来像没反应。
+        // 开后台任务保轮询继续跑（系统给的时间内），回来即已登录或已更新状态。
+        beginBackground()
+        pollTask = Task { await run(gen) }
     }
+    private func beginBackground() {
+        endBackground()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "qr-login-poll") { [weak self] in
+            self?.endBackground()
+        }
+    }
+    private func endBackground() {
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+    func alive(_ gen: Int) -> Bool { gen == generation && !Task.isCancelled }
     func makeQR(_ text: String) -> UIImage? {
         let f = CIFilter.qrCodeGenerator()
         f.message = Data(text.utf8); f.correctionLevel = "M"
@@ -1788,18 +1923,28 @@ let platforms:[Platform]=[
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false; cfg.httpCookieAcceptPolicy = .never
-        guard let (data, resp) = try? await URLSession(configuration: cfg).data(for: r),
-              let http = resp as? HTTPURLResponse else { return (Data(), [:], "") }
+        // 登录 cookie 常下发在跳转链中间一跳（如 QQ check_sig 的 302），
+        // URLSession 自动跟跳转只回最后一跳的头，中间的 Set-Cookie 全丢，
+        // 扫码成功也换不到 cookie。用 delegate 逐跳收集并带进下一跳请求。
+        let collector = RedirectCookieCollector(seed: cookie)
+        let session = URLSession(configuration: cfg, delegate: collector, delegateQueue: nil)
+        guard let (data, resp) = try? await session.data(for: r),
+              let http = resp as? HTTPURLResponse else {
+            session.finishTasksAndInvalidate()
+            return (Data(), [:], collector.cookieString)
+        }
         var headers: [String: String] = [:]
         for (k, v) in http.allHeaderFields { headers["\(k)"] = "\(v)" }
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
-        let cookieStr = cookies.filter { !$0.value.isEmpty }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        return (data, headers, cookieStr)
+        collector.collect(headers: headers, url: url)
+        session.finishTasksAndInvalidate()
+        return (data, headers, collector.cookieString)
     }
     func json(_ data: Data) -> [String: Any] {
         (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
-    func saveLogin(_ cookie: String) {
+    func saveLogin(_ cookie: String, gen: Int? = nil) {
+        if let gen = gen, !alive(gen) { return }
+        endBackground()
         let old = PlatformAPI.cookie(platform.name)
         var merged = PlatformAPI.dict(old)
         for (k, v) in PlatformAPI.dict(cookie) { merged[k] = v }
@@ -1808,13 +1953,14 @@ let platforms:[Platform]=[
         AccountAvatar.markLoggedIn(platform.name)
         status = "登录成功"; done = true
     }
-    func run() async {
+    func run(_ gen: Int) async {
         switch platform.name {
-        case "网易云": await wyQR()
-        case "QQ音乐": await qqQR()
-        case "酷狗": await kgQR()
-        default: await sodaQR()
+        case "网易云": await wyQR(gen)
+        case "QQ音乐": await qqQR(gen)
+        case "酷狗": await kgQR(gen)
+        default: await sodaQR(gen)
         }
+        if alive(gen) { endBackground() }
     }
     // base64 二维码图（可能带 data: 前缀）
     func qrImageFromBase64(_ raw: String) -> UIImage? {
@@ -1824,23 +1970,46 @@ let platforms:[Platform]=[
         return UIImage(data: d)
     }
     // 网易云：login/qrcode/unikey -> 轮询 client/login，803 成功带 MUSIC_U
-    func wyQR() async {
-        let (data, _, _) = await req("https://music.163.com/api/login/qrcode/unikey?type=1", referer: "https://music.163.com/")
+    func wyQR(_ gen: Int) async {
+        let (data, _, seedCookie) = await req("https://music.163.com/api/login/qrcode/unikey?type=1", referer: "https://music.163.com/")
+        guard alive(gen) else { return }
         let unikey = PlatformAPI.str(json(data)["unikey"])
         guard !unikey.isEmpty else { status = "二维码获取失败，点刷新二维码重试"; return }
         qrImage = makeQR("https://music.163.com/login?codekey=\(unikey)")
         status = "等待扫码"
-        for _ in 0..<60 {
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            let (d, _, cookie) = await req("https://music.163.com/api/login/qrcode/client/login?type=1&key=\(unikey)&csrf_token=", referer: "https://music.163.com/")
-            switch PlatformAPI.int(json(d)["code"]) {
+        // 取码时下发的 NMTID 带进轮询；轮询给足 5 分钟（截图扫码+切 App 确认
+        // 常超过原来的 2 分钟，轮询先停了确认完就没反应）
+        var jar = PlatformAPI.dict(seedCookie)
+        var scanned = false
+        var successNoCookie = 0
+        for _ in 0..<200 {
+            if !alive(gen) { return }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !alive(gen) { return }
+            let cookieIn = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            let (d, _, cookie) = await req("https://music.163.com/api/login/qrcode/client/login?type=1&key=\(unikey)&csrf_token=", referer: "https://music.163.com/", cookie: cookieIn)
+            if !alive(gen) { return }
+            for (k, v) in PlatformAPI.dict(cookie) { jar[k] = v }
+            let obj = json(d)
+            // 803 的 cookie 有时在响应体 cookie 字段里，不只在 Set-Cookie 头
+            for (k, v) in PlatformAPI.dict(PlatformAPI.str(obj["cookie"])) { jar[k] = v }
+            switch PlatformAPI.int(obj["code"]) {
             case 803:
-                if cookie.contains("MUSIC_U") { saveLogin(cookie); return }
-                status = "扫码成功但没拿到 cookie，刷新重试"; return
-            case 802: status = "已扫码，在手机上确认登录"
+                if !(jar["MUSIC_U"] ?? "").isEmpty {
+                    saveLogin(jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), gen: gen)
+                    return
+                }
+                // 已确认但 cookie 还没下发：继续轮询几轮拿，不直接判失败
+                successNoCookie += 1
+                status = "已确认登录，正在获取登录信息…"
+                if successNoCookie > 6 { status = "扫码成功但没拿到 cookie，刷新重试"; return }
+            case 802:
+                scanned = true
+                status = "已扫码，在手机上确认登录"
             case 800: status = "二维码过期，点刷新二维码"; return
-            default: status = "等待扫码"
+            default:
+                // 网络抖动/空响应不许把已扫码状态打回等待扫码
+                if !scanned { status = "等待扫码" }
             }
         }
         status = "二维码过期，点刷新二维码"
@@ -1853,24 +2022,29 @@ let platforms:[Platform]=[
         for c in s.utf16 { e = e &* 33 &+ Int32(c) }
         return Int(e & 0x7fffffff)
     }
-    func qqQR() async {
+    func qqQR(_ gen: Int) async {
         let t = String(format: "%.17f", Double.random(in: 0..<1))
         let show = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(t)&daid=383&pt_3rd_aid=100497308"
         let (data, _, cookie) = await req(show, referer: "https://y.qq.com/")
+        guard alive(gen) else { return }
         guard let img = UIImage(data: data) else { status = "二维码获取失败，点刷新或用 PC 网页登录"; return }
         qrImage = img; status = "等待扫码"
         let qrsig = PlatformAPI.dict(cookie)["qrsig"] ?? ""
         guard !qrsig.isEmpty else { status = "没拿到 qrsig，用 PC 网页登录"; return }
         let token = hash33(qrsig)
-        for _ in 0..<60 {
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        var scanned = false
+        for _ in 0..<200 {
+            if !alive(gen) { return }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !alive(gen) { return }
             let ms = Int(Date().timeIntervalSince1970 * 1000)
             let url = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fy.qq.com%2F&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(ms)&js_ver=24082715&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
-            let (d, _, _) = await req(url, referer: "https://y.qq.com/", cookie: "qrsig=\(qrsig)")
+            // ptqrlogin 成功那一跳本身就下发 skey/p_skey 等 cookie，原来丢掉了
+            let (d, _, pollCookie) = await req(url, referer: "https://y.qq.com/", cookie: "qrsig=\(qrsig)")
+            if !alive(gen) { return }
             let text = String(data: d, encoding: .utf8) ?? ""
-            if text.contains("二维码未失效") { status = "等待扫码"; continue }
-            if text.contains("二维码认证中") { status = "已扫码，在手机上确认登录"; continue }
+            if text.contains("二维码未失效") { if !scanned { status = "等待扫码" }; continue }
+            if text.contains("二维码认证中") { scanned = true; status = "已扫码，在手机上确认登录"; continue }
             if text.contains("二维码已失效") { status = "二维码过期，点刷新二维码"; return }
             if text.contains("登录成功") {
                 // 提取 check_sig 跳转地址，换取登录 cookie
@@ -1878,28 +2052,38 @@ let platforms:[Platform]=[
                 if let a = text.range(of: "https://"), let b = text[a.lowerBound...].firstIndex(of: "'") {
                     target = String(text[a.lowerBound..<b])
                 }
-                var all = cookie
+                // check_sig 跳转链逐跳收集 cookie（req 的 delegate 已处理），
+                // 再带全部 cookie 访问 y.qq.com 换 qqmusic_key
+                var jar = PlatformAPI.dict(cookie)
+                for (k, v) in PlatformAPI.dict(pollCookie) { jar[k] = v }
+                status = "已确认登录，正在获取登录信息…"
                 if !target.isEmpty {
-                    let (_, _, c2) = await req(target, referer: "https://y.qq.com/", cookie: cookie)
-                    if !c2.isEmpty { all += "; " + c2 }
+                    let (_, _, c2) = await req(target, referer: "https://y.qq.com/",
+                        cookie: jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                    for (k, v) in PlatformAPI.dict(c2) { jar[k] = v }
                 }
-                let (_, _, c3) = await req("https://y.qq.com/n/ryqq/profile", referer: "https://y.qq.com/", cookie: all)
-                if !c3.isEmpty { all += "; " + c3 }
-                if all.contains("p_skey") || all.contains("qqmusic_key") || all.contains("qm_keyst") {
-                    saveLogin(all)
+                if !alive(gen) { return }
+                let (_, _, c3) = await req("https://y.qq.com/n/ryqq/profile", referer: "https://y.qq.com/",
+                    cookie: jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                for (k, v) in PlatformAPI.dict(c3) { jar[k] = v }
+                if !alive(gen) { return }
+                let all = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                if !(jar["p_skey"] ?? "").isEmpty || !(jar["qqmusic_key"] ?? "").isEmpty
+                    || !(jar["qm_keyst"] ?? "").isEmpty || !(jar["skey"] ?? "").isEmpty {
+                    saveLogin(all, gen: gen)
                 } else {
                     status = "扫码成功但没换到 QQ音乐 cookie，用 PC 网页登录兜底"
                 }
                 return
             }
-            status = "等待扫码"
+            if !scanned { status = "等待扫码" }
         }
         status = "二维码过期，点刷新二维码"
     }
     // 汽水：api.qishui.com passport 二维码（get_qrcode 取码，check_qrconnect 轮询，
     // 成功下发 sessionid 等 cookie）。实测取码+等待状态通；扫码后若触发短信验证（MFA）
     // 本版不走验证流程，如实提示用 PC 网页登录。
-    func sodaQR() async {
+    func sodaQR(_ gen: Int) async {
         // 参数对齐实测可用的精简版：多带 device 参数和假 bd-ticket-guard 头
         // 会在扫码确认后触发 error_code=7 限流，卡在「接口冷却中」登不进去。
         let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
@@ -1912,6 +2096,7 @@ let platforms:[Platform]=[
             ("next", "https://api.qishui.com"), ("need_logo", "false"),
             ("need_short_url", "false"), ("is_new_login", "1")])
         let (data, _, cookie0) = await req(createURL, ua: ua, headers: ["Accept": "application/json, text/javascript"])
+        guard alive(gen) else { return }
         let obj = json(data)
         let d = obj["data"] as? [String: Any] ?? [:]
         let token = PlatformAPI.str(d["token"])
@@ -1940,8 +2125,9 @@ let platforms:[Platform]=[
         var backoff: UInt64 = 1_500_000_000
         var scannedAt: Date? = nil
         while Date() < deadline {
-            if Task.isCancelled { return }
+            if !alive(gen) { return }
             try? await Task.sleep(nanoseconds: backoff)
+            if !alive(gen) { return }
             let cookieStr = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
             let (cd, respHeaders, cc) = await req(checkURL, cookie: cookieStr, method: "POST", body: form, ua: ua, headers: headers)
             for (k, v) in PlatformAPI.dict(cc) { cookies[k] = v }
@@ -1957,7 +2143,7 @@ let platforms:[Platform]=[
             }
             if cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil
                 || cookies["sid_tt"] != nil || cookies["sid_guard"] != nil {
-                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), gen: gen)
                 return
             }
             let co = json(cd)
@@ -1982,7 +2168,7 @@ let platforms:[Platform]=[
             }
             if cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil
                 || cookies["sid_tt"] != nil || cookies["sid_guard"] != nil {
-                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                saveLogin(cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), gen: gen)
                 return
             }
             if errCode == 7 {
@@ -2033,7 +2219,7 @@ let platforms:[Platform]=[
         }
         return digits.reversed().map(String.init).joined()
     }
-    func kgQR() async {
+    func kgQR(_ gen: Int) async {
         let guid = UUID().uuidString.lowercased()
         let mid = kgMid(guid)
         let chars = Array("1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -2058,6 +2244,7 @@ let platforms:[Platform]=[
         }
         let created = await kgGet("/v2/qrcode", ["appid": "1001", "type": "1", "plat": "4",
             "qrcode_txt": "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&", "srcappid": "2919"])
+        guard alive(gen) else { return }
         let cdata = created["data"] as? [String: Any] ?? [:]
         let key = PlatformAPI.str(cdata["qrcode"])
         guard !key.isEmpty else {
@@ -2067,30 +2254,48 @@ let platforms:[Platform]=[
         qrImage = qrImageFromBase64(PlatformAPI.str(cdata["qrcode_img"]))
             ?? makeQR("https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=\(PlatformAPI.q(key))")
         status = "等待扫码"
-        for _ in 0..<150 {
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        var scanned = false
+        var successNoToken = 0
+        for _ in 0..<200 {
+            if !alive(gen) { return }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !alive(gen) { return }
             let obj = await kgGet("/v2/get_userinfo_qrcode",
                                   ["plat": "4", "appid": "3116", "srcappid": "2919", "qrcode": key])
+            if !alive(gen) { return }
             let d = obj["data"] as? [String: Any] ?? [:]
+            // token/userid 字段位置各版本不一：data 直下或 data.info 里都找
+            let info = d["info"] as? [String: Any] ?? [:]
+            let token = PlatformAPI.str(d["token"]).isEmpty ? PlatformAPI.str(info["token"]) : PlatformAPI.str(d["token"])
+            let useridRaw = PlatformAPI.str(d["userid"]).isEmpty ? PlatformAPI.str(d["user_id"]) : PlatformAPI.str(d["userid"])
+            let userid = useridRaw.isEmpty ? PlatformAPI.str(info["userid"]) : useridRaw
             switch PlatformAPI.int(d["status"]) {
             case 4:
-                let token = PlatformAPI.str(d["token"])
-                let userid = PlatformAPI.str(d["userid"])
                 guard !token.isEmpty, !userid.isEmpty, userid != "0" else {
-                    status = "扫码成功但没拿到 token，刷新重试或用 PC 网页登录"
-                    return
+                    // 已确认但 token 还没下发：继续轮询几轮，不直接判失败
+                    successNoToken += 1
+                    status = "已确认登录，正在获取登录信息…"
+                    if successNoToken > 6 { status = "扫码成功但没拿到 token，刷新重试或用 PC 网页登录"; return }
+                    continue
                 }
                 var all = device
                 all["token"] = token; all["userid"] = userid
-                saveLogin(all.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                saveLogin(all.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), gen: gen)
                 return
-            case 2, 3: status = "已扫码，请在手机上确认登录"
+            case 2, 3:
+                scanned = true
+                status = "已扫码，请在手机上确认登录"
             case -1, 5, 6: status = "二维码过期，点刷新二维码"; return
-            case 0, 1: if status != "已扫码，请在手机上确认登录" { status = "等待扫码" }
+            case 0, 1: if !scanned { status = "等待扫码" }
             default:
-                status = "扫码状态异常（status=\(PlatformAPI.int(d["status"]))），刷新重试或用 PC 网页登录"
-                return
+                // 未知状态不直接判死：带 token 就按成功存，没有就继续轮询到过期
+                if !token.isEmpty, !userid.isEmpty, userid != "0" {
+                    var all = device
+                    all["token"] = token; all["userid"] = userid
+                    saveLogin(all.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), gen: gen)
+                    return
+                }
+                if !scanned { status = "等待扫码" }
             }
         }
         status = "二维码过期，点刷新二维码"
@@ -2169,6 +2374,7 @@ struct AccountView: View {
     @State private var webPlatform: Platform?
     @State private var refresh = 0
     @StateObject private var qr = QRLoginModel(platforms[3])
+    @ObservedObject private var player = Player.shared
     @Environment(\.dismiss) var dismiss
     var platform: Platform { platforms.first { $0.name == selected } ?? platforms[0] }
     func icon(_ name: String) -> (String, Color) {
@@ -2180,12 +2386,24 @@ struct AccountView: View {
         }
     }
     var body: some View {
+        let _ = refresh
         ZStack {
             Color(white: 0.07).ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 22) {
                     Text("添加音乐平台账号").font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
                         .padding(.top, 36)
+                    // 累计听歌时长置顶（本地统计真出声的播放时间）
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.fill").foregroundStyle(.green)
+                        Text("累计听歌时长").foregroundStyle(.white)
+                        Spacer()
+                        Text(Player.listenTimeText(player.totalListenSec))
+                            .font(.system(size: 17, weight: .semibold)).foregroundStyle(.green)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 20)
                     HStack(spacing: 10) {
                         ForEach(platforms) { pf in
                             let on = pf.name == selected
@@ -2264,8 +2482,11 @@ struct AccountView: View {
                 }
             }
         }
-        .id(refresh)
-        .onAppear { if mode == 0 { qr.start(platform) } }
+        .onAppear {
+            // 只在还没有二维码时启动：从 PC 网页登录 sheet 返回等场景
+            // onAppear 会再触发，无条件 start 会把已登录/已扫码状态清掉重来
+            if mode == 0, qr.qrImage == nil, !qr.done { qr.start(platform) }
+        }
         .onDisappear { qr.stop() }
         .onChange(of: qr.done) { _, d in if d { refresh += 1 } }
         .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf) }
@@ -2588,6 +2809,9 @@ struct SettingsView: View {
                         }
                     }
                     Text("按所选音质解析播放链接，所选音质拿不到时自动降级到能播的音质。正在播的歌不打断，下一首起生效；缓存按音质分开存。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("桌面歌词", isOn: Binding(get: { p.desktopLyrics }, set: { p.setDesktopLyrics($0) }))
+                    Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
