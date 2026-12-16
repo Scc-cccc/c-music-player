@@ -403,8 +403,8 @@ func hex(_ s:String)->Color{
         if song == nil, launchRandomAvailable { launchPlay(); return }
         play()
     }
-    // 刚进 App 未选歌点播放：优先播最近播放的歌单（从最近播到的那首接着播，
-    // 整张歌单进待放）；没有最近记录才随机抽歌单/歌曲
+    // 刚进 App 未选歌点播放：优先播最近播放的歌单（整张歌单进待放，
+    // 在歌单里随机选一首播，不固定上次那首/第一首）；没有最近记录才随机抽歌单/歌曲
     private func launchPlay() {
         guard !randomLoading else { return }
         if let recent = loadRecentPlaylist() {
@@ -420,16 +420,20 @@ func hex(_ s:String)->Color{
                     let tracks = (fresh != nil && !fresh!.isEmpty) ? fresh! : recent.tracks
                     // 整张都拉不到、快照又只有一首：别只播一首，改随机抽整张歌单
                     if tracks.count <= 1, fresh == nil { randomPlayOnLaunch(); return }
+                    // 整张进待放，随机选一首播；能避开上次那首就避开，避免看起来固定
                     let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
-                    let pick = tracks.first(where: { $0.id == songId }) ?? tracks[0]
+                    let pool = tracks.filter { $0.id != songId }
+                    let pick = (pool.isEmpty ? tracks : pool).randomElement() ?? tracks[0]
                     msg = ""
                     playSong(pick, all: tracks, playlist: pl, playlistName: recent.name)
                 }
                 return
             }
             if recent.tracks.count > 1 {
+                // 快照整张进待放，同样随机选一首，能避开上次那首就避开
                 let songId = UserDefaults.standard.string(forKey: "recentSongId") ?? ""
-                let pick = recent.tracks.first(where: { $0.id == songId }) ?? recent.tracks[0]
+                let pool = recent.tracks.filter { $0.id != songId }
+                let pick = (pool.isEmpty ? recent.tracks : pool).randomElement() ?? recent.tracks[0]
                 playSong(pick, all: recent.tracks, playlist: recent.playlist, playlistName: recent.name)
                 return
             }
