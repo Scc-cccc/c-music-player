@@ -97,6 +97,8 @@ struct LockScreenView: View {
                         .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     if !state.lyric.isEmpty {
                         Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                            .contentTransition(.opacity)
+                            .animation(.easeInOut(duration: 0.25), value: state.lyric)
                     }
                 }
                 Spacer()
@@ -139,6 +141,8 @@ struct CMusicLiveActivity: Widget {
                                     Text(context.state.lyric)
                                         .font(.caption).foregroundStyle(.white.opacity(0.9))
                                         .lineLimit(1)
+                                        .contentTransition(.opacity)
+                                        .animation(.easeInOut(duration: 0.25), value: context.state.lyric)
                                 }
                             }
                             Spacer()
