@@ -2,101 +2,129 @@ import SwiftUI
 import AVFoundation
 import JavaScriptCore
 import WebKit
+import CryptoKit
 
 struct Song: Identifiable, Codable, Hashable {
     var id: String; var title: String; var artist: String; var album: String
-    var colors: [String]; var lyrics: [String]; var platform: String = "演示"
+    var colors: [String]; var lyrics: [String]; var platform: String = ""
     var url: String? = nil
+    var source: String = ""
+    var rawId: String = ""
+    var hash: String = ""
+    var img: String = ""
+    var durationSec: Double = 0
 }
 
-let demoSongs: [Song] = [
-    Song(id:"1",title:"落日电台",artist:"晚风合唱团",album:"黄昏",colors:["F59E0B","7C3AED","EC4899"],lyrics:["黄昏把海面染成橘子汽水","晚风路过小镇的屋顶","像极了我们没说完的话","帆船把影子拖得很长","灯火一盏一盏亮起来"]),
-    Song(id:"2",title:"深海来信",artist:"蓝鲸乐队",album:"深海",colors:["0EA5E9","164E63","22D3EE"],lyrics:["海底的信漂了三千里","字迹被潮汐慢慢洗去","你说等春天再拆开看","可春天早就沉进海里"]),
-    Song(id:"3",title:"霓虹雨",artist:"夜行者",album:"城市",colors:["A855F7","EC4899","312E81"],lyrics:["霓虹在雨里开成花","街道把影子拉得很长","我们淋着雨也不说话","心跳比鼓点还要响"]),
-    Song(id:"4",title:"青柠清晨",artist:"小满",album:"清晨",colors:["84CC16","FEF08A","10B981"],lyrics:["青柠的香气飘进窗","清晨把梦轻轻叫醒","你笑着说今天很好","阳光落在你的肩膀"]),
-]
+let emptySong = Song(id: "empty", title: "还没有选歌", artist: "去歌单或搜索选一首", album: "", colors: ["312E81", "7C3AED", "0EA5E9"], lyrics: ["从「我的歌单」或搜索里点一首歌"], platform: "")
 
 func hex(_ s:String)->Color{
     var v:UInt64=0; Scanner(string:s).scanHexInt64(&v)
     return Color(red:Double((v>>16)&255)/255,green:Double((v>>8)&255)/255,blue:Double(v&255)/255)
 }
 
+
 @MainActor final class Player: ObservableObject {
-    @Published var queue:[Song]=demoSongs
-    @Published var index=0
-    @Published var playing=false
-    @Published var progress:Double=0
-    @Published var favorites:Set<String>=Set(UserDefaults.standard.stringArray(forKey:"favs") ?? [])
-    @Published var sources:[String]=UserDefaults.standard.stringArray(forKey:"sources") ?? []
-    // 用 AVAudioPlayer 播内存生成的 wav，不再用 AVAudioEngine：
-    // 旧写法把 44100 单声道 buffer schedule 到默认格式(立体声)连接的 node 上，格式不一致直接崩。
-    private var audio:AVAudioPlayer?
-    private var loadedIndex = -1
-    private var timer:Timer?
-    private var wavCache:[Int:Data]=[:]
-    var song:Song{ queue[min(index,max(0,queue.count-1))] }
-    var duration:Double{48}
-    func toggle(){ playing ? pause() : play() }
-    func play(){
-        guard !queue.isEmpty else{return}
+    @Published var queue: [Song] = []
+    @Published var index = 0
+    @Published var playing = false
+    @Published var progress: Double = 0
+    @Published var msg = ""
+    @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
+    @Published var favSongs: [Song] = Player.loadFavSongs()
+    @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
+    private var av: AVPlayer?
+    private var loadedURL = ""
+    private var timer: Timer?
+    static func loadFavSongs() -> [Song] {
+        guard let d = UserDefaults.standard.data(forKey: "favSongs"),
+              let v = try? JSONDecoder().decode([Song].self, from: d) else { return [] }
+        return v
+    }
+    var song: Song? { queue.indices.contains(index) ? queue[index] : nil }
+    var duration: Double {
+        if let d = av?.currentItem?.duration.seconds, d.isFinite, d > 0 { return d }
+        return song?.durationSec ?? 0
+    }
+    func toggle() { playing ? pause() : play() }
+    func playSong(_ s: Song, all: [Song]? = nil) {
+        if let all = all, !all.isEmpty {
+            queue = all
+            index = all.firstIndex(where: { $0.id == s.id }) ?? 0
+        } else if let i = queue.firstIndex(where: { $0.id == s.id }) {
+            index = i
+        } else {
+            queue.append(s); index = queue.count - 1
+        }
+        progress = 0; loadedURL = ""; av?.pause(); av = nil
+        playing = true; play()
+    }
+    func play() {
+        guard let cur = song else { msg = "还没有选歌，去歌单或搜索选一首"; playing = false; return }
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        if audio==nil || loadedIndex != index { loadCurrent() }
-        guard let a=audio else{ playing=false; return }
-        if a.currentTime>=duration-0.1 { a.currentTime=0 }
-        a.play(); playing=true; startTimer()
-    }
-    func pause(){ audio?.pause(); playing=false; timer?.invalidate() }
-    func seek(_ p:Double){
-        progress=min(1,max(0,p))
-        if audio==nil || loadedIndex != index { loadCurrent() }
-        audio?.currentTime=progress*duration
-    }
-    func next(){ guard !queue.isEmpty else{return}; index=(index+1)%queue.count; restart() }
-    func prev(){ guard !queue.isEmpty else{return}; index=(index-1+queue.count)%queue.count; restart() }
-    func jump(_ i:Int){ guard queue.indices.contains(i) else{return}; index=i; restart() }
-    private func restart(){
-        progress=0; loadCurrent()
-        if playing { audio?.play(); startTimer() }
-    }
-    private func loadCurrent(){
-        audio?.stop(); audio=nil; loadedIndex=index
-        let data=wavCache[index] ?? makeWav(index)
-        wavCache[index]=data
-        audio=try? AVAudioPlayer(data:data)
-        audio?.prepareToPlay()
-    }
-    private func startTimer(){
-        timer?.invalidate()
-        timer=Timer.scheduledTimer(withTimeInterval:0.25,repeats:true){[weak self] _ in
-            Task{@MainActor in guard let s=self,s.playing,let a=s.audio else{return}
-                s.progress=min(1,a.currentTime/s.duration)
-                if !a.isPlaying && a.currentTime>=s.duration-0.3 { s.next() } } }
-    }
-    // 生成 16bit 单声道 wav 数据（演示氛围音），AVAudioPlayer 直接播，无格式协商问题
-    private func makeWav(_ idx:Int)->Data{
-        let sr=22050; let frames=sr*Int(duration)
-        var data=Data(); data.reserveCapacity(44+frames*2)
-        func u32(_ v:UInt32){ var x=v.littleEndian; withUnsafeBytes(of:&x){data.append(contentsOf:$0)} }
-        func u16(_ v:UInt16){ var x=v.littleEndian; withUnsafeBytes(of:&x){data.append(contentsOf:$0)} }
-        data.append("RIFF".data(using:.ascii)!); u32(UInt32(36+frames*2))
-        data.append("WAVEfmt ".data(using:.ascii)!); u32(16); u16(1); u16(1)
-        u32(UInt32(sr)); u32(UInt32(sr*2)); u16(2); u16(16)
-        data.append("data".data(using:.ascii)!); u32(UInt32(frames*2))
-        let base=[261.6,293.7,329.6,349.2][idx%4]
-        let notes=[1.0,1.25,1.5,2.0,1.5,1.25]
-        var samples=[Int16](); samples.reserveCapacity(frames)
-        for i in 0..<frames{
-            let t=Double(i)/Double(sr); let f=base*notes[Int(t/2)%notes.count]
-            let env=min(1.0,t/0.5)*min(1.0,(duration-t)/2)
-            let v=sin(2*Double.pi*f*t)*0.18*env + sin(2*Double.pi*f*2*t)*0.05*env
-            samples.append(Int16(max(-1,min(1,v))*32767))
+        if let u = cur.url, !u.isEmpty {
+            start(url: u)
+        } else {
+            playing = true; msg = "音源解析中…"
+            let targetId = cur.id
+            Task {
+                do {
+                    let u = try await SourceEngine.shared.resolve(song: cur, sources: sources)
+                    guard self.song?.id == targetId else { return }
+                    self.queue[self.index].url = u
+                    self.msg = ""
+                    if self.playing { self.start(url: u) }
+                } catch {
+                    guard self.song?.id == targetId else { return }
+                    self.playing = false
+                    self.msg = "解析不到播放链接：\((error as? APIError)?.msg ?? error.localizedDescription)"
+                }
+            }
         }
-        samples.withUnsafeBufferPointer{ data.append(Data(buffer:$0)) }
-        return data
     }
-    func toggleFav(_ s:Song){ if favorites.contains(s.id){favorites.remove(s.id)}else{favorites.insert(s.id)}
-        UserDefaults.standard.set(Array(favorites),forKey:"favs") }
+    private func start(url: String) {
+        guard let u = URL(string: url) else { playing = false; msg = "播放链接不对"; return }
+        if av == nil || loadedURL != url {
+            av?.pause()
+            av = AVPlayer(playerItem: AVPlayerItem(url: u))
+            loadedURL = url
+        }
+        av?.play(); playing = true; startTimer()
+    }
+    func pause() { av?.pause(); playing = false; timer?.invalidate() }
+    func seek(_ p: Double) {
+        progress = min(1, max(0, p))
+        guard duration > 0, let av = av else { return }
+        av.seek(to: CMTime(seconds: progress * duration, preferredTimescale: 600))
+    }
+    func next() { guard !queue.isEmpty else { return }; index = (index + 1) % queue.count; restart() }
+    func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
+    func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; index = i; restart() }
+    private func restart() {
+        progress = 0; loadedURL = ""; av?.pause(); av = nil
+        if playing { play() }
+    }
+    private func startTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let s = self, s.playing, let av = s.av else { return }
+                let t = av.currentTime().seconds
+                if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
+                if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0,
+                   t >= item.duration.seconds - 0.3 { s.next() }
+            }
+        }
+    }
+    func toggleFav(_ s: Song) {
+        if favorites.contains(s.id) {
+            favorites.remove(s.id); favSongs.removeAll { $0.id == s.id }
+        } else {
+            favorites.insert(s.id); favSongs.append(s)
+        }
+        UserDefaults.standard.set(Array(favorites), forKey: "favs")
+        if let d = try? JSONEncoder().encode(favSongs) { UserDefaults.standard.set(d, forKey: "favSongs") }
+    }
 }
 
 struct SpringButton: ButtonStyle {
@@ -159,24 +187,26 @@ struct ContentView: View {
     @State private var sheet:Sheet?
     var body: some View {
         ZStack{
-            MeshBG(colors:p.song.colors)
+            let cur = p.song ?? emptySong
+            MeshBG(colors:cur.colors)
             VStack(spacing:10){
                 Spacer().frame(height:26)
-                Vinyl(song:p.song,playing:p.playing)
+                Vinyl(song:cur,playing:p.playing)
                 VStack(spacing:5){
-                    Text(p.song.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
-                    Text("\(p.song.artist) · \(p.song.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
-                    HStack(spacing:7){ ForEach(p.song.colors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
+                    Text(cur.title).font(.system(size:26,weight:.bold)).foregroundStyle(.white)
+                    Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
+                    HStack(spacing:7){ ForEach(cur.colors,id:\.self){c in Circle().fill(hex(c)).frame(width:12,height:12)}
                         Text("封面取色").font(.caption).foregroundStyle(.white.opacity(0.6)) }
                 }
-                LyricsView(song:p.song,progress:p.progress)
+                LyricsView(song:cur,progress:p.progress)
+                if !p.msg.isEmpty{ Text(p.msg).font(.caption).foregroundStyle(.white.opacity(0.85)).padding(.horizontal,24).multilineTextAlignment(.center) }
                 VStack(spacing:8){
                     Slider(value:Binding(get:{p.progress},set:{p.seek($0)}),in:0...1).tint(.white)
                     HStack{ Text(fmt(p.progress*p.duration)); Spacer(); Text(fmt(p.duration)) }
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                 }.padding(.horizontal,24)
                 HStack{
-                    Button{p.toggleFav(p.song)}label:{Image(systemName:p.favorites.contains(p.song.id) ? "heart.fill":"heart").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}
+                    Button{if let cur2 = p.song{ p.toggleFav(cur2) }}label:{Image(systemName:(p.song.map{ p.favorites.contains($0.id) } ?? false) ? "heart.fill":"heart").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}
                         .buttonStyle(SpringButton())
                     Spacer()
                     HStack(spacing:28){
@@ -203,7 +233,7 @@ struct ContentView: View {
             case .library: LibraryView(p:p,sheet:$sheet)
             case .settings: SettingsView(p:p)
             case .queue: QueueView(p:p)
-            case .playlists: PlaylistsView()
+            case .playlists: PlaylistsView(p:p)
             case .favorites: FavoritesView(p:p)
             }
         }
@@ -258,20 +288,21 @@ struct LibraryView: View {
                     .pickerStyle(.segmented).padding(.horizontal)
                 if tab==0{
                     ScrollView{ LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:16){
-                        ForEach(demoSongs){ s in
+                        ForEach(p.queue){ s in
                             VStack(alignment:.leading){
                                 RoundedRectangle(cornerRadius:18).fill(LinearGradient(colors:s.colors.map(hex),startPoint:.topLeading,endPoint:.bottomTrailing)).frame(height:150)
                                 Text(s.album).font(.headline); Text(s.artist).font(.caption).foregroundStyle(.secondary)
-                            }.onTapGesture{ if let i=p.queue.firstIndex(of:s){p.jump(i);p.play()} }
+                            }.onTapGesture{ p.playSong(s) }
                         } }.padding() }
                 } else if tab==1{
-                    List(Array(Set(demoSongs.map(\.artist))),id:\.self){ a in
-                        NavigationLink(a){ List(demoSongs.filter{$0.artist==a}){ s in SongRow(song:s,p:p){ if let i=p.queue.firstIndex(of:s){p.jump(i);p.play()} } } }
+                    List(Array(Set(p.queue.map(\.artist))),id:\.self){ a in
+                        NavigationLink(a){ List(p.queue.filter{$0.artist==a}){ s in SongRow(song:s,p:p){ p.playSong(s) } } }
                     }
                 } else {
-                    List(demoSongs){ s in SongRow(song:s,p:p){ if let i=p.queue.firstIndex(of:s){p.jump(i);p.play()} } }
+                    List(p.queue){ s in SongRow(song:s,p:p){ p.playSong(s) } }
                 }
             }.navigationTitle("曲库")
+            .overlay{ if p.queue.isEmpty{ Text("还没有歌曲，去「我的歌单」或搜索添加").foregroundStyle(.secondary).padding() } }
         }
     }
     func card(_ t:String,_ icon:String)->some View{
@@ -286,12 +317,12 @@ struct QueueView: View {
         NavigationStack{
             List{
                 ForEach(Array(p.queue.enumerated()),id:\.element.id){ i,s in
-                    HStack{ SongRow(song:s,p:p){p.jump(i);p.play()}
+                    HStack{ SongRow(song:s,p:p){ p.playSong(s) }
                         if i==p.index{ Text("正在播放").font(.caption).foregroundStyle(.green) }
                         else if i==p.index+1{ Text("下一首").font(.caption).foregroundStyle(.secondary) } }
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
             }.navigationTitle("待放歌单")
-            .toolbar{ Button("清空"){ let cur=p.song; p.queue=[cur]; p.index=0 } }
+            .toolbar{ Button("清空"){ if let cur = p.song{ p.queue = [cur]; p.index = 0 } else { p.queue = [] } } }
         }
     }
 }
@@ -300,20 +331,10 @@ struct FavoritesView: View {
     @ObservedObject var p:Player
     var body: some View {
         NavigationStack{
-            List(demoSongs.filter{p.favorites.contains($0.id)}){ s in
-                SongRow(song:s,p:p){ if let i=p.queue.firstIndex(of:s){p.jump(i);p.play()} }
+            List(p.favSongs){ s in
+                SongRow(song:s,p:p){ p.playSong(s) }
             }.navigationTitle("我的收藏")
             .overlay{ if p.favorites.isEmpty{ Text("还没有收藏，点爱心收藏歌曲").foregroundStyle(.secondary) } }
-        }
-    }
-}
-
-struct PlaylistsView: View {
-    var body: some View {
-        NavigationStack{
-            List(["网易云","QQ音乐","酷狗","汽水"],id:\.self){ name in
-                HStack{ Text(name); Spacer(); Text("未登录").foregroundStyle(.secondary) }
-            }.navigationTitle("我的歌单")
         }
     }
 }
@@ -425,7 +446,6 @@ struct WebViewBox: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source:js,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
         let w=WKWebView(frame:.zero,configuration:cfg)
         w.customUserAgent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-        w.allowsMagnification=true
         w.navigationDelegate=model
         model.webView=w
         if let u=URL(string:model.platform.url){ w.load(URLRequest(url:u)) }
@@ -444,7 +464,7 @@ struct SearchView: View {
                 Picker("",selection:$platform){ ForEach(["网易云","QQ音乐","酷狗","汽水"],id:\.self){Text($0).tag($0)} }
                     .pickerStyle(.segmented).padding(.horizontal)
                 if !msg.isEmpty{ Text(msg).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-                List(results){ s in SongRow(song:s,p:p){ p.queue.append(s); p.jump(p.queue.count-1); p.play() } }
+                List(results){ s in SongRow(song:s,p:p){ p.playSong(s) } }
             }.navigationTitle("搜索")
             .searchable(text:$q,prompt:"搜歌曲")
             .onSubmit(of:.search){ Task{ await search() } }
@@ -464,15 +484,86 @@ struct SearchView: View {
             guard let id=d["id"] as? Int, let name=d["name"] as? String else{return nil}
             let artists=(d["artists"] as? [[String:Any]])?.compactMap{$0["name"] as? String}.joined(separator:"/") ?? ""
             let album=(d["album"] as? [String:Any])?["name"] as? String ?? ""
-            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:["（歌词待音源解析）"],platform:"网易云")
+            return Song(id:"wy\(id)",title:name,artist:artists,album:album,colors:["EF4444","7C3AED","F59E0B"],lyrics:["（歌词待音源解析）"],platform:"网易云",source:"wy",rawId:"\(id)")
         }
         msg=results.isEmpty ? "没搜到" : "点歌曲加入待放（播放需导入音源解析）"
+    }
+}
+
+
+struct EditSource: Identifiable { var id: String; var entry: String }
+struct SourceEditView: View {
+    @ObservedObject var p: Player
+    var entry: String
+    @Environment(\.dismiss) var dismiss
+    @State private var name = ""
+    @State private var link = ""
+    @State private var enabled = true
+    @State private var msg = ""
+    @State private var busy = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("音源") {
+                    TextField("名称", text: $name)
+                    TextField("链接（.js 脚本地址）", text: $link).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never).keyboardType(.URL)
+                    Toggle("启用", isOn: $enabled)
+                    if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
+                }
+                Section {
+                    Button(busy ? "重新导入中…" : "保存并重新导入") { Task { await save() } }.disabled(busy)
+                    Button("删除这个音源", role: .destructive) {
+                        p.sources.removeAll { $0 == entry }
+                        UserDefaults.standard.set(p.sources, forKey: "sources")
+                        dismiss()
+                    }
+                }
+            }.navigationTitle("修改音源")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .onAppear {
+                let parts = entry.split(separator: "|").map(String.init)
+                name = parts.first ?? ""
+                link = parts.count > 1 ? parts[1] : ""
+                enabled = parts.count < 4 || parts[3] != "0"
+            }
+        }
+    }
+    func save() async {
+        busy = true; defer { busy = false }
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("http") else { msg = "链接不对，要 http 开头的 .js 地址"; return }
+        msg = "下载脚本中…"
+        do {
+            let script = try await SourceDownload.fetch(trimmed)
+            var finalName = name.trimmingCharacters(in: .whitespaces)
+            if finalName.isEmpty {
+                for line in script.components(separatedBy: "\n").prefix(30) where line.contains("@name") {
+                    finalName = line.components(separatedBy: "@name").last?.trimmingCharacters(in: .whitespaces) ?? ""
+                    if !finalName.isEmpty { break }
+                }
+            }
+            if finalName.isEmpty { finalName = "未命名音源" }
+            msg = "脚本已下载，运行验证中…"
+            switch await SourceEngine.shared.load(script: script, name: finalName) {
+            case .success(let plats):
+                let newEntry = "\(finalName)|\(trimmed)|支持：\(plats.joined(separator: "、"))|\(enabled ? "1" : "0")"
+                if let i = p.sources.firstIndex(of: entry) { p.sources[i] = newEntry } else { p.sources.append(newEntry) }
+                UserDefaults.standard.set(p.sources, forKey: "sources")
+                dismiss()
+            case .failure(let e):
+                msg = "导入失败，脚本运行报错：\(e)"
+            }
+        } catch {
+            msg = "导入失败：\((error as? APIError)?.msg ?? error.localizedDescription)"
+        }
     }
 }
 
 struct SettingsView: View {
     @ObservedObject var p:Player
     @State private var link=""; @State private var msg=""; @State private var busy=false
+    @State private var editing: EditSource?
     var body: some View {
         NavigationStack{
             Form{
@@ -483,16 +574,27 @@ struct SettingsView: View {
                     Button("填入示例链接"){ link="https://cdn.jsdelivr.net/gh/dialen2/lx-music-source@main/lx-source.js" }
                     if !msg.isEmpty{ Text(msg).font(.caption).foregroundStyle(.secondary) }
                     ForEach(p.sources,id:\.self){ s in
-                        let parts=s.split(separator:"|",maxSplits:2).map(String.init)
-                        VStack(alignment:.leading,spacing:2){
-                            Text(parts.first ?? s).font(.subheadline)
-                            if parts.count>2{ Text(parts[2]).font(.caption).foregroundStyle(.secondary) }
-                            Text(parts.count>1 ? parts[1] : s).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        }
+                        let parts=s.split(separator:"|").map(String.init)
+                        HStack{
+                            VStack(alignment:.leading,spacing:2){
+                                Text(parts.first ?? s).font(.subheadline)
+                                if parts.count>2{ Text(parts[2]).font(.caption).foregroundStyle(.secondary) }
+                                Text(parts.count>1 ? parts[1] : s).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Toggle("",isOn:Binding(get:{ parts.count<4 || parts[3] != "0" },
+                                set:{ on in
+                                    var np=parts; while np.count<4{ np.append("") }
+                                    np[3]=on ? "1" : "0"
+                                    if let i=p.sources.firstIndex(of:s){ p.sources[i]=np.joined(separator:"|") }
+                                    UserDefaults.standard.set(p.sources,forKey:"sources")
+                                })).labelsHidden()
+                        }.contentShape(Rectangle()).onTapGesture{ editing=EditSource(id:s,entry:s) }
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
                 }
                 Section("关于"){ Text("C Music v1 原型") }
             }.navigationTitle("设置")
+            .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
         }
     }
     func importSource() async {
@@ -653,6 +755,531 @@ final class SourceEngine {
         }
     }
 }
+
+
+// MARK: - 四家平台歌单（用登录后存本地的 cookie 拉取，失败如实报错，不造假数据）
+struct APIError: Error { var msg: String }
+struct PlaylistInfo: Identifiable, Hashable {
+    var id: String; var rawId: String; var name: String; var cover: String; var count: Int; var platform: String
+}
+
+enum PlatformAPI {
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+    static func cookie(_ platform: String) -> String { UserDefaults.standard.string(forKey: "cookie_\(platform)") ?? "" }
+    static func dict(_ cookie: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for part in cookie.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            if kv.count == 2 { out[kv[0]] = kv[1] }
+        }
+        return out
+    }
+    static func str(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+    static func int(_ v: Any?) -> Int {
+        if let n = v as? NSNumber { return n.intValue }
+        return Int(str(v)) ?? 0
+    }
+    static func dicts(_ v: Any?) -> [[String: Any]] { (v as? [[String: Any]]) ?? [] }
+    static func q(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? s
+    }
+    static func colors(_ platform: String) -> [String] {
+        switch platform {
+        case "网易云": return ["EF4444", "7C3AED", "F59E0B"]
+        case "QQ音乐": return ["22C55E", "0EA5E9", "FACC15"]
+        case "酷狗": return ["2563EB", "06B6D4", "A855F7"]
+        default: return ["F97316", "EC4899", "7C3AED"]
+        }
+    }
+    static func http(_ urlStr: String, cookie: String, referer: String = "", ua: String = "",
+                     method: String = "GET", body: Data? = nil, headers: [String: String] = [:]) async throws -> [String: Any] {
+        guard let url = URL(string: urlStr) else { throw APIError(msg: "接口地址不对") }
+        var req = URLRequest(url: url)
+        req.httpMethod = method; req.timeoutInterval = 20; req.httpBody = body
+        req.setValue(ua.isEmpty ? desktopUA : ua, forHTTPHeaderField: "User-Agent")
+        if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        if !referer.isEmpty { req.setValue(referer, forHTTPHeaderField: "Referer") }
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let data: Data; let resp: URLResponse
+        do { (data, resp) = try await URLSession.shared.data(for: req) }
+        catch { throw APIError(msg: "网络失败：\(error.localizedDescription)") }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        var text = String(data: data, encoding: .utf8) ?? ""
+        if let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a <= b {
+            text = String(text[a...b])
+        }
+        guard let d = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            throw APIError(msg: "HTTP \(code)，返回不是 JSON：\(String(text.prefix(80)))")
+        }
+        if code != 200 {
+            let m = str(obj["msg"] ?? obj["message"] ?? obj["error"])
+            throw APIError(msg: "HTTP \(code)\(m.isEmpty ? "" : "：\(m)")")
+        }
+        return obj
+    }
+
+    static func playlists(_ platform: String) async throws -> [PlaylistInfo] {
+        let c = cookie(platform)
+        guard !c.isEmpty else { throw APIError(msg: "未登录，去账号页登录") }
+        switch platform {
+        case "网易云": return try await wyPlaylists(c)
+        case "QQ音乐": return try await qqPlaylists(c)
+        case "酷狗": return try await kgPlaylists(c)
+        default: return try await sodaPlaylists(c)
+        }
+    }
+    static func tracks(_ pl: PlaylistInfo) async throws -> [Song] {
+        let c = cookie(pl.platform)
+        guard !c.isEmpty else { throw APIError(msg: "未登录，去账号页登录") }
+        switch pl.platform {
+        case "网易云": return try await wyTracks(c, pl.rawId)
+        case "QQ音乐": return try await qqTracks(c, pl.rawId)
+        case "酷狗": return try await kgTracks(c, pl.rawId)
+        default: return try await sodaTracks(c, pl.rawId)
+        }
+    }
+
+    // 网易云：account/get 拿 uid，再 user/playlist；详情 v6/playlist/detail
+    static func wyPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        let acc = try await http("https://music.163.com/api/nuser/account/get", cookie: c, referer: "https://music.163.com/")
+        let profile = acc["profile"] as? [String: Any] ?? [:]
+        let account = acc["account"] as? [String: Any] ?? [:]
+        let uid = str(profile["userId"] ?? account["id"])
+        guard !uid.isEmpty, uid != "0" else {
+            throw APIError(msg: "网易云没拿到账号 id（code=\(str(acc["code"]))），cookie 可能过期，重新登录")
+        }
+        let obj = try await http("https://music.163.com/api/user/playlist/?offset=0&limit=100&uid=\(uid)", cookie: c, referer: "https://music.163.com/")
+        let list = dicts(obj["playlist"])
+        if list.isEmpty { throw APIError(msg: "网易云歌单为空（code=\(str(obj["code"]))）") }
+        return list.map { d in
+            PlaylistInfo(id: "wy-\(str(d["id"]))", rawId: str(d["id"]), name: str(d["name"]),
+                         cover: str(d["coverImgUrl"]), count: int(d["trackCount"]), platform: "网易云")
+        }
+    }
+    static func wyTracks(_ c: String, _ id: String) async throws -> [Song] {
+        var obj = try await http("https://music.163.com/api/v6/playlist/detail?id=\(id)&n=1000", cookie: c, referer: "https://music.163.com/")
+        var tracks = dicts((obj["playlist"] as? [String: Any])?["tracks"])
+        if tracks.isEmpty {
+            obj = try await http("https://music.163.com/api/playlist/detail?id=\(id)", cookie: c, referer: "https://music.163.com/")
+            tracks = dicts((obj["result"] as? [String: Any])?["tracks"])
+        }
+        if tracks.isEmpty { throw APIError(msg: "网易云歌单歌曲为空（code=\(str(obj["code"]))），可能需重新登录") }
+        return tracks.map { d in
+            let al = (d["al"] as? [String: Any]) ?? (d["album"] as? [String: Any]) ?? [:]
+            let ars = dicts(d["ar"] ?? d["artists"]).map { str($0["name"]) }.joined(separator: "/")
+            return Song(id: "wy\(str(d["id"]))", title: str(d["name"]), artist: ars, album: str(al["name"]),
+                        colors: colors("网易云"), lyrics: ["（歌词待音源解析）"], platform: "网易云",
+                        source: "wy", rawId: str(d["id"]), img: str(al["picUrl"]),
+                        durationSec: Double(int(d["dt"] ?? d["duration"])) / 1000)
+        }
+    }
+
+    // QQ音乐：fcg_user_created_diss 拿创建歌单，fcg_ucc_getcdinfo_byids_cp 拿歌曲
+    static func qqUin(_ c: String) -> String {
+        let d = dict(c)
+        for k in ["uin", "qqmusic_uin", "p_uin", "login_uin", "wxuin"] {
+            let v = (d[k] ?? "").filter { $0.isNumber }
+            if !v.isEmpty, v != "0" { return v }
+        }
+        return ""
+    }
+    static func qqPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        let uin = qqUin(c)
+        guard !uin.isEmpty else { throw APIError(msg: "QQ cookie 里没有 uin，重新登录") }
+        let url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=\(uin)&sin=0&size=100&format=json&inCharset=utf8&outCharset=utf-8"
+        let obj = try await http(url, cookie: c, referer: "https://y.qq.com/")
+        guard int(obj["code"]) == 0 else {
+            throw APIError(msg: "QQ 接口 code=\(str(obj["code"])) \(str(obj["message"]))，cookie 可能过期")
+        }
+        let data = obj["data"] as? [String: Any] ?? [:]
+        var out: [PlaylistInfo] = []
+        for d in dicts(data["disslist"]) {
+            var pid = str(d["dissid"]); if pid.isEmpty || pid == "0" { pid = str(d["tid"]) }
+            if pid.isEmpty || pid == "0" { pid = str(d["dirid"]) }
+            let name = str(d["diss_name"] ?? d["title"])
+            if pid.isEmpty || name.isEmpty { continue }
+            out.append(PlaylistInfo(id: "tx-\(pid)", rawId: pid, name: name,
+                                    cover: str(d["diss_cover"] ?? d["cover"]),
+                                    count: int(d["song_cnt"] ?? d["song_num"] ?? d["song_count"]), platform: "QQ音乐"))
+        }
+        if out.isEmpty { throw APIError(msg: "QQ 歌单为空，可能微信登录的歌单接口不通，试 QQ 扫码登录") }
+        return out
+    }
+    static func qqTracks(_ c: String, _ id: String) async throws -> [Song] {
+        let uin = qqUin(c)
+        let url = "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(id)&g_tk=5381&loginUin=\(uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        let obj = try await http(url, cookie: c, referer: "https://y.qq.com/")
+        let cd = dicts(obj["cdlist"]).first ?? [:]
+        let list = dicts(cd["songlist"])
+        if list.isEmpty { throw APIError(msg: "QQ 歌单歌曲为空（code=\(str(obj["code"]))）") }
+        return list.map { d in
+            let album = d["album"] as? [String: Any] ?? [:]
+            let albummid = str(album["mid"] ?? d["albummid"])
+            let file = d["file"] as? [String: Any] ?? [:]
+            let mid = str(d["mid"] ?? d["songmid"])
+            return Song(id: "tx\(mid)", title: str(d["name"] ?? d["songname"] ?? d["title"]),
+                        artist: dicts(d["singer"]).map { str($0["name"]) }.joined(separator: "/"),
+                        album: str(album["name"] ?? d["albumname"]), colors: colors("QQ音乐"),
+                        lyrics: ["（歌词待音源解析）"], platform: "QQ音乐", source: "tx", rawId: mid,
+                        hash: str(file["media_mid"] ?? d["media_mid"]),
+                        img: albummid.isEmpty ? "" : "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albummid).jpg",
+                        durationSec: Double(int(d["interval"])))
+        }
+    }
+
+    // 酷狗：有 App token 走 cloudlist 网关（签名），否则 m.kugou 按 userid 拉公开歌单
+    static func kgCreds(_ c: String) -> (userid: String, token: String, mid: String, dfid: String) {
+        var d = dict(c)
+        if let inner = d["KuGoo"]?.removingPercentEncoding {
+            for part in inner.split(separator: "&") {
+                let kv = part.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2, d[kv[0]] == nil { d[kv[0]] = kv[1] }
+            }
+        }
+        return (d["userid"] ?? d["KugooID"] ?? "", d["token"] ?? "", d["KUGOU_API_MID"] ?? "-", d["dfid"] ?? "-")
+    }
+    static func md5(_ s: String) -> String {
+        Insecure.MD5.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    static func kgGateway(_ path: String, _ c: String, _ bodyObj: [String: Any], plat: Bool) async throws -> [String: Any] {
+        let cred = kgCreds(c)
+        let body = (try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])) ?? Data()
+        let bodyStr = String(data: body, encoding: .utf8) ?? ""
+        let ts = String(Int(Date().timeIntervalSince1970))
+        var params: [String: String] = ["dfid": cred.dfid, "mid": cred.mid, "uuid": "-",
+                                        "appid": "3116", "clientver": "11440", "clienttime": ts,
+                                        "token": cred.token, "userid": cred.userid]
+        if plat { params["plat"] = "1" }
+        let pairs = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
+        let key = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+        params["signature"] = md5(key + pairs + bodyStr + key)
+        let qs = params.keys.sorted().map { "\(q($0))=\(q(params[$0] ?? ""))" }.joined(separator: "&")
+        return try await http("https://gateway.kugou.com\(path)?\(qs)", cookie: c,
+                              ua: "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi",
+                              method: "POST", body: body,
+                              headers: ["Content-Type": "application/json", "x-router": "cloudlist.service.kugou.com",
+                                        "dfid": cred.dfid, "clienttime": ts, "mid": cred.mid,
+                                        "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1",
+                                        "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F"])
+    }
+    static func kgParsePlaylists(_ obj: [String: Any], cloud: Bool) -> [PlaylistInfo] {
+        let data = obj["data"] as? [String: Any] ?? obj
+        var list = dicts(data["info"]); if list.isEmpty { list = dicts(data["list"]) }
+        if list.isEmpty { list = dicts(obj["info"]) }
+        return list.compactMap { d in
+            var pid = str(d["specialid"] ?? d["listid"] ?? d["id"])
+            let name = str(d["specialname"] ?? d["name"] ?? d["title"])
+            if pid.isEmpty || name.isEmpty { return nil }
+            if cloud { pid = "cloudlist:" + pid }
+            return PlaylistInfo(id: "kg-\(pid)", rawId: pid, name: name,
+                                cover: str(d["imgurl"] ?? d["pic"] ?? d["cover"] ?? d["img"]),
+                                count: int(d["songcount"] ?? d["count"] ?? d["song_count"]), platform: "酷狗")
+        }
+    }
+    static func kgPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        let cred = kgCreds(c)
+        guard !cred.userid.isEmpty, cred.userid != "0" else {
+            throw APIError(msg: "酷狗 cookie 里没有 userid，重新登录")
+        }
+        var lastErr = ""
+        if !cred.token.isEmpty {
+            do {
+                let obj = try await kgGateway("/v7/get_all_list", c,
+                    ["userid": cred.userid, "token": cred.token, "total_ver": 979, "type": 2, "page": 1, "pagesize": 100], plat: true)
+                let out = kgParsePlaylists(obj, cloud: true)
+                if !out.isEmpty { return out }
+                lastErr = "cloudlist 返回空（status=\(str(obj["status"])) error_code=\(str(obj["error_code"]))）"
+            } catch { lastErr = (error as? APIError)?.msg ?? error.localizedDescription }
+        }
+        do {
+            let obj = try await http("https://m.kugou.com/plist/index/\(cred.userid)?json=true&page=1&pagesize=100",
+                                     cookie: c, referer: "http://m.kugou.com/",
+                                     ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1")
+            let out = kgParsePlaylists(obj, cloud: false)
+            if !out.isEmpty { return out }
+            lastErr += " m.kugou 返回空"
+        } catch { lastErr += " " + ((error as? APIError)?.msg ?? error.localizedDescription) }
+        throw APIError(msg: "酷狗歌单拉不到：\(lastErr)。网页 cookie 可能没有 App token")
+    }
+    static func kgSong(_ d: [String: Any]) -> Song {
+        var title = str(d["name"] ?? d["songname"] ?? d["title"])
+        var artist = str(d["singername"] ?? d["author_name"] ?? d["singer"])
+        let filename = str(d["filename"])
+        if title.isEmpty, !filename.isEmpty {
+            let parts = filename.components(separatedBy: " - ")
+            if parts.count >= 2 { artist = parts[0]; title = parts.dropFirst().joined(separator: " - ") }
+            else { title = filename }
+        }
+        let hash = str(d["hash"] ?? d["Hash"])
+        let dur = int(d["timelength"] ?? d["duration"])
+        return Song(id: "kg\(hash)", title: title, artist: artist, album: str(d["album_name"] ?? d["albumname"]),
+                    colors: colors("酷狗"), lyrics: ["（歌词待音源解析）"], platform: "酷狗",
+                    source: "kg", rawId: str(d["audio_id"] ?? d["album_audio_id"] ?? d["id"]), hash: hash,
+                    img: str(d["cover"] ?? d["imgurl"] ?? d["album_img"]),
+                    durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur))
+    }
+    static func kgTracks(_ c: String, _ id: String) async throws -> [Song] {
+        if id.hasPrefix("cloudlist:") {
+            let cred = kgCreds(c)
+            let listid = String(id.dropFirst("cloudlist:".count))
+            let obj = try await kgGateway("/v4/get_list_all_file", c,
+                ["listid": listid, "userid": cred.userid, "area_code": 1, "show_relate_goods": 1,
+                 "pagesize": 300, "allplatform": 1, "show_cover": 1, "type": 0, "token": cred.token, "page": 1], plat: false)
+            let list = dicts((obj["data"] as? [String: Any])?["info"])
+            if list.isEmpty { throw APIError(msg: "酷狗歌单歌曲为空（status=\(str(obj["status"])) error_code=\(str(obj["error_code"]))）") }
+            return list.map(kgSong)
+        }
+        let obj = try await http("https://mobilecdn.kugou.com/api/v3/special/song?version=9108&specialid=\(id)&plat=0&pagesize=-1&area_code=1&page=1&with_res_tag=1",
+                                 cookie: c, referer: "http://m.kugou.com/",
+                                 ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1")
+        let list = dicts((obj["data"] as? [String: Any])?["info"])
+        if list.isEmpty { throw APIError(msg: "酷狗歌单歌曲为空（status=\(str(obj["status"]))）") }
+        return list.map(kgSong)
+    }
+
+    // 汽水：api.qishui.com luna/pc 接口。抖音 cookie 不一定能用，失败如实报
+    static func sodaParams() -> String {
+        let ms = Int(Date().timeIntervalSince1970 * 1000)
+        let pairs: [(String, String)] = [("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"),
+            ("geo_region", "cn"), ("os_region", "cn"), ("device_id", "\(ms)"), ("iid", "\(ms + 1)"),
+            ("version_name", "3.3.0"), ("version_code", "30030000"), ("channel", "official"),
+            ("build_mode", "master"), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
+            ("device_platform", "windows"), ("device_type", "Windows"), ("os_version", "Windows 11"), ("fp", "\(ms)")]
+        return pairs.map { "\(q($0.0))=\(q($0.1))" }.joined(separator: "&")
+    }
+    static func sodaHTTP(_ url: String, _ c: String) async throws -> [String: Any] {
+        let obj = try await http(url, cookie: c, ua: "LunaPC/3.3.0(359450208)",
+                                 headers: ["x-luna-background-type": "foreground",
+                                           "x-luna-is-background-req": "0", "x-luna-is-local-user": "1"])
+        if int(obj["status_code"]) != 0 {
+            let info = obj["status_info"] as? [String: Any] ?? [:]
+            throw APIError(msg: "汽水接口 status_code=\(str(obj["status_code"])) \(str(info["status_msg"]))。抖音 cookie 可能不能用于汽水，需汽水账号 cookie")
+        }
+        return obj
+    }
+    static func sodaCover(_ d: [String: Any]) -> String {
+        let cover = d["url_cover"] as? [String: Any] ?? [:]
+        return (cover["urls"] as? [String])?.first ?? ""
+    }
+    static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        let me = try await sodaHTTP("https://api.qishui.com/luna/pc/me?\(sodaParams())", c)
+        let uid = str((me["my_info"] as? [String: Any])?["id"])
+        guard !uid.isEmpty else { throw APIError(msg: "汽水没拿到账号 id，cookie 可能不是汽水的") }
+        let obj = try await sodaHTTP("https://api.qishui.com/luna/pc/user/playlist?\(sodaParams())&user_id=\(q(uid))&cursor=&count=50", c)
+        let list = dicts(obj["playlists"])
+        if list.isEmpty { throw APIError(msg: "汽水歌单为空") }
+        return list.map { d in
+            PlaylistInfo(id: "qs-\(str(d["id"]))", rawId: str(d["id"]),
+                         name: str(d["title"] ?? d["public_title"]), cover: sodaCover(d),
+                         count: int(d["count_tracks"] ?? (d["resource_cnt"] as? [String: Any])?["track_cnt"]), platform: "汽水")
+        }
+    }
+    static func sodaTracks(_ c: String, _ id: String) async throws -> [Song] {
+        let obj = try await sodaHTTP("https://api.qishui.com/luna/pc/playlist/detail?\(sodaParams())&playlist_id=\(q(id))&cursor=&count=100", c)
+        var out: [Song] = []
+        for item in dicts(obj["media_resources"]) where str(item["type"]) == "track" {
+            let entity = item["entity"] as? [String: Any] ?? [:]
+            let wrapper = entity["track_wrapper"] as? [String: Any] ?? [:]
+            let t = wrapper["track"] as? [String: Any] ?? [:]
+            if str(t["id"]).isEmpty { continue }
+            let album = t["album"] as? [String: Any] ?? [:]
+            let dur = int(t["duration"])
+            out.append(Song(id: "qs\(str(t["id"]))", title: str(t["name"]),
+                            artist: dicts(t["artists"]).map { str($0["name"]) }.joined(separator: "/"),
+                            album: str(album["name"]), colors: colors("汽水"),
+                            lyrics: ["（歌词待音源解析）"], platform: "汽水", source: "qs",
+                            rawId: str(t["id"]), img: sodaCover(album),
+                            durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur)))
+        }
+        if out.isEmpty { throw APIError(msg: "汽水歌单歌曲为空") }
+        return out
+    }
+}
+
+struct PlaylistsView: View {
+    @ObservedObject var p: Player
+    @State private var sections: [(String, [PlaylistInfo], String)] = []
+    @State private var loading = true
+    var body: some View {
+        NavigationStack {
+            List {
+                if loading { HStack { ProgressView(); Text("拉取四家歌单中…") } }
+                ForEach(sections, id: \.0) { sec in
+                    Section(sec.0) {
+                        if !sec.2.isEmpty { Text(sec.2).font(.caption).foregroundStyle(.secondary) }
+                        ForEach(sec.1) { pl in
+                            NavigationLink {
+                                PlaylistDetailView(p: p, playlist: pl)
+                            } label: {
+                                HStack {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(LinearGradient(colors: PlatformAPI.colors(pl.platform).map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .frame(width: 48, height: 48)
+                                    VStack(alignment: .leading) {
+                                        Text(pl.name).font(.headline)
+                                        Text(pl.count > 0 ? "\(pl.count) 首" : pl.platform).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }.navigationTitle("我的歌单")
+            .toolbar { Button("刷新") { Task { await load() } } }
+            .task { await load() }
+        }
+    }
+    func load() async {
+        loading = true
+        var out: [(String, [PlaylistInfo], String)] = []
+        for pf in platforms {
+            do {
+                let list = try await PlatformAPI.playlists(pf.name)
+                out.append((pf.name, list, ""))
+            } catch {
+                out.append((pf.name, [], (error as? APIError)?.msg ?? error.localizedDescription))
+            }
+        }
+        sections = out; loading = false
+    }
+}
+
+struct PlaylistDetailView: View {
+    @ObservedObject var p: Player
+    var playlist: PlaylistInfo
+    @State private var tracks: [Song] = []
+    @State private var msg = "加载中…"
+    var body: some View {
+        List {
+            if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
+            ForEach(tracks) { s in
+                SongRow(song: s, p: p) { p.playSong(s, all: tracks) }
+            }
+        }.navigationTitle(playlist.name)
+        .task {
+            do {
+                tracks = try await PlatformAPI.tracks(playlist)
+                msg = tracks.isEmpty ? "没有歌曲" : "\(tracks.count) 首，点歌加入待放并用音源解析播放"
+            } catch {
+                msg = "拉取失败：\((error as? APIError)?.msg ?? error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - 音源解析播放链接（lx on request 处理器，action musicUrl）
+extension SourceEngine {
+    func resolve(song: Song, sources: [String]) async throws -> String {
+        let enabled = sources.filter { entry in
+            let parts = entry.split(separator: "|").map(String.init)
+            return parts.count < 4 || parts[3] != "0"
+        }
+        guard !enabled.isEmpty else { throw APIError(msg: "还没导入音源，去设置里导入") }
+        guard !song.source.isEmpty else { throw APIError(msg: "这首歌没有平台信息，解析不了") }
+        var lastErr = ""
+        for entry in enabled {
+            let parts = entry.split(separator: "|").map(String.init)
+            guard parts.count >= 2 else { continue }
+            do {
+                let script = try await SourceDownload.fetch(parts[1])
+                let name = parts[0]
+                if case .failure(let e) = await load(script: script, name: name) {
+                    lastErr = "\(name)：\(e)"; continue
+                }
+                for quality in ["320k", "128k"] {
+                    do { return try await callHandler(song: song, quality: quality) }
+                    catch { lastErr = "\(name) \(quality)：\((error as? APIError)?.msg ?? error.localizedDescription)" }
+                }
+            } catch {
+                lastErr = (error as? APIError)?.msg ?? error.localizedDescription
+            }
+        }
+        throw APIError(msg: lastErr.isEmpty ? "音源没返回链接" : lastErr)
+    }
+    func callHandler(song: Song, quality: String) async throws -> String {
+        let info: [String: Any] = [
+            "id": song.rawId, "songmid": song.rawId, "hash": song.hash, "media_mid": song.hash,
+            "rid": song.rawId, "copyrightId": song.rawId,
+            "name": song.title, "title": song.title, "singer": song.artist, "artist": song.artist,
+            "albumName": song.album, "album": song.album, "albumId": "", "source": song.source,
+            "interval": song.durationSec > 0 ? String(format: "%d:%02d", Int(song.durationSec) / 60, Int(song.durationSec) % 60) : "",
+            "img": song.img, "picUrl": song.img,
+            "types": [["type": "320k", "size": ""], ["type": "128k", "size": ""]],
+            "_types": ["320k": ["size": ""], "128k": ["size": ""]],
+        ]
+        let infoJson = String(data: (try? JSONSerialization.data(withJSONObject: info)) ?? Data(), encoding: .utf8) ?? "{}"
+        return try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard let ctx = self.contexts.last else {
+                    cont.resume(throwing: APIError(msg: "音源没加载")); return
+                }
+                var resumed = false
+                func finish(_ r: Result<String, Error>) {
+                    if !resumed { resumed = true; cont.resume(with: r) }
+                }
+                let doneBlock: @convention(block) (String?, String?) -> Void = { err, url in
+                    if let url = url, url.hasPrefix("http") { finish(.success(url)) }
+                    else { finish(.failure(APIError(msg: err ?? "音源没返回链接"))) }
+                }
+                ctx.setObject(doneBlock, forKeyedSubscript: "__nativeDone" as NSString)
+                let js = """
+                (function(){
+                  try{
+                    var h = __lxHandlers['request'];
+                    if(!h){ __nativeDone('音源没有 request 处理器', null); return; }
+                    var r = h({source:'\(song.source)', action:'musicUrl', info:{type:'\(quality)', musicInfo:\(infoJson)}});
+                    Promise.resolve(r).then(function(u){
+                      if(typeof u === 'string'){ __nativeDone(null, u); }
+                      else if(u && u.url){ __nativeDone(null, u.url); }
+                      else if(u && u.data && u.data.url){ __nativeDone(null, u.data.url); }
+                      else { __nativeDone('音源返回了非链接：' + JSON.stringify(u).slice(0,120), null); }
+                    }).catch(function(e){ __nativeDone(String((e && e.message) || e), null); });
+                  }catch(e){ __nativeDone(String((e && e.message) || e), null); }
+                })();
+                """
+                ctx.evaluateScript(js)
+                self.queue.asyncAfter(deadline: .now() + 25) {
+                    finish(.failure(APIError(msg: "解析超时（25 秒）")))
+                }
+            }
+        }
+    }
+}
+
+enum SourceDownload {
+    static func fetch(_ link: String) async throws -> String {
+        var candidates: [String] = []
+        if let m = mirror(link) { candidates.append(m) }
+        candidates.append(link)
+        var lastErr = ""
+        for c in candidates {
+            guard let url = URL(string: c) else { continue }
+            var req = URLRequest(url: url); req.timeoutInterval = 20
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let text = String(data: data, encoding: .utf8) ?? ""
+                let head = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)
+                if code == 200, head != "{", head != "<", text.count > 100 { return text }
+                lastErr = "HTTP \(code)，下载到的不是脚本"
+            } catch { lastErr = error.localizedDescription }
+        }
+        throw APIError(msg: "音源下载失败：\(lastErr)")
+    }
+    static func mirror(_ s: String) -> String? {
+        let parts = s.replacingOccurrences(of: "https://raw.githubusercontent.com/", with: "")
+            .split(separator: "/").map(String.init)
+        guard s.contains("raw.githubusercontent.com"), parts.count >= 4 else { return nil }
+        return "https://cdn.jsdelivr.net/gh/\(parts[0])/\(parts[1])@\(parts[2])/\(parts[3...].joined(separator: "/"))"
+    }
+}
+
 
 @main struct CMusicApp: App {
     var body: some Scene { WindowGroup{ ContentView() } }
