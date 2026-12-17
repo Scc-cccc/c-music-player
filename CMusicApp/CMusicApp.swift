@@ -1357,11 +1357,12 @@ final class EQTapContext {
         UserDefaults.standard.set(bgMode, forKey: "bgMode")
         UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
     }
+    // 累计听歌时长精确到秒：X 小时 Y 分 Z 秒 / X 分 Z 秒 / Z 秒
     static func listenTimeText(_ sec: Double) -> String {
-        let total = Int(sec)
+        let total = max(0, Int(sec))
         if total < 60 { return "\(total) 秒" }
-        if total < 3600 { return "\(total / 60) 分钟" }
-        return "\(total / 3600) 小时 \(total % 3600 / 60) 分钟"
+        if total < 3600 { return "\(total / 60) 分 \(total % 60) 秒" }
+        return "\(total / 3600) 小时 \(total % 3600 / 60) 分 \(total % 60) 秒"
     }
     // 桌面歌词：把当前歌 + 整首歌词时间轴写进 App Group 共享区，小组件按句首时间
     // 预排 timeline 逐句更新。系统对小组件刷新次数有限制，靠预排做到逐句实时；
@@ -2201,10 +2202,13 @@ final class EQTapContext {
                     let delta = min(5, max(0, tickNow.timeIntervalSince(last)))
                     s.totalListenSec += delta
                     s.unsavedListenSec += delta
+                    // 显示精确到秒：整秒变化就刷新账户页数字；落盘仍 5 秒一次
+                    if Int(s.totalListenSec) != Int(s.totalListenDisplay) {
+                        s.totalListenDisplay = s.totalListenSec
+                    }
                     if s.unsavedListenSec >= 5 {
                         s.unsavedListenSec = 0
                         UserDefaults.standard.set(s.totalListenSec, forKey: "totalListenSec")
-                        s.totalListenDisplay = s.totalListenSec
                     }
                 }
                 s.lastTickAt = tickNow
