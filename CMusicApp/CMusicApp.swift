@@ -801,6 +801,22 @@ final class EQTapContext {
     @Published var seconds: Double = 0
 }
 
+// 分段校准的一段：start 是歌词时间轴上的段首（第一段 0），advance 是
+// 这一段的提前量。音源版本间奏长短不同时偏移会在某段突然跳变，整首
+// 一个偏移必然一段对一段错，分段后每段各测各的
+struct LyricCalibSegment: Codable, Equatable {
+    var start: Double
+    var advance: Double
+}
+// 一段锚点的测量结果（锚点下标区间 + 提前量 + 平均上升）
+struct CalibSegMeasure {
+    var lo: Int
+    var hi: Int
+    var advance: Double
+    var avgRise: Double
+    var bestIndex: Int
+}
+
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
     @Published var queue: [Song] = []
@@ -841,15 +857,20 @@ final class EQTapContext {
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
     // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
     // 偏移（正 = 歌词提前显示，负 = 延后），按歌曲 id 持久化，下次直接用。
-    // 不再有手动滑杆，也不再有全局校准（旧全局值会让每首歌一起错位，已弃用）；
-    // lyricAdvanceOverrides 只由自动校准写入。0.3.4 的门槛太松（4 个锚点、
-    // 一次测量就永久锁定），az 反馈校完更对不上：0.3.5 起旧校准值全部作废
-    // 重测（版本标记 lyricCalibVersion，见 init），新测量要过更严的门槛且
-    // 两次独立测量一致才存，宁可不校准不可校错。
+    // 不再有手动滑杆，也不再有全局校准（旧全局值会让每首歌一起错位，已弃用）。
+    // 0.3.8 起分段校准：音源版本间奏长短不同时偏移会在某段突然跳变
+    // （az 的 h3r3 从「掏空」开始偏），整首一个偏移必然一段对一段错；
+    // 现在按锚点分段测偏移（最多 3 段），段界落在间奏后第一句。
+    // lyricCalibSegments 是分段结果，lyricAdvanceOverrides 是旧版整首
+    // 一个偏移（读时当一段用，测出分段后被分段结果取代）。测量要过
+    // 严门槛且两次独立测量一致才存，宁可不校准不可校错。
     @Published var autoCalibEnabled: Bool = UserDefaults.standard.object(forKey: "lyricAutoCalib") as? Bool ?? true
     @Published var lyricAdvanceOverrides: [String: Double] = Player.loadLyricAdvanceOverrides()
-    // 当前生效的校准提前量（App 内歌词/灵动岛/小组件/点歌词同一口径，只此一处）。
-    // 播放中测出新值时它以 0.5 秒/秒平滑逼近目标，不跳行闪烁；切歌直接到位。
+    @Published var lyricCalibSegments: [String: [LyricCalibSegment]] = Player.loadLyricCalibSegments()
+    // 当前生效的校准提前量（当前段的值；App 内歌词/岛判定读它，
+    // 点歌词/小组件/岛调度按句所属段取已存值，同一口径）。
+    // 播放中测出新值时它以 0.5 秒/秒平滑逼近目标，不跳行闪烁；
+    // 切歌/跨段界直接到位。
     @Published var lyricAdvance: Double = 0
     private var lyricAdvanceTarget: Double = 0
     // 已认真听过但测不出可信偏移的歌（歌曲 id -> 时间戳）：不再反复试，
@@ -858,9 +879,14 @@ final class EQTapContext {
     // 待确认的校准候选：第一次测出只记候选不应用，隔一段时间锚点变多后
     // 第二次测出且两者接近才存下应用；不一致就换新候选重新等确认
     private var calibCandidateSongId = ""
-    private var calibCandidateAdvance: Double? = nil
+    private var calibCandidateSegments: [LyricCalibSegment] = []
     private var calibCandidateAt = Date.distantPast
     private var calibCandidateAnchors = 0
+    // 上次测量时的歌曲 + 已覆盖锚点数：只在新锚点被包络覆盖时才测，
+    // 已存校准也继续听后段（前段先存下整首偏移，后段跳变出现时改分段）
+    private var lastCalibAnchorKey = ""
+    // 当前播放位置落在第几段：跨段界直接切新段提前量，不平滑
+    private var calibSegmentIndexAtPlayhead = 0
     // 当前播放项代次：tap 包络归属靠它区分新旧歌（Crossfade 淡出层不记账）
     private var calibGen: Int32 = 0
     private var lastCalibCheckAt = Date.distantPast
@@ -966,6 +992,13 @@ final class EQTapContext {
     private var pendingSeek: Double? = nil
     private var timer: Timer?
     private var liveActivity: Activity<CMusicActivityAttributes>?
+    // 启动时上一进程残留的活动 id（正在结束，不许领养）和正在结束的
+    // 多余活动 id（防每句歌词同步都重复发结束）
+    private var leftoverActivityIds: Set<String> = []
+    private var endingActivityIds: Set<String> = []
+    // 灵动岛心跳：播放中每 30 秒同步一次刷新 staleDate。App 被杀后
+    // 没人再刷新，75 秒后活动变 stale，岛上信息自动清空，不残留
+    private var lastActivityHeartbeatAt = Date.distantPast
     private var rateObs: NSKeyValueObservation?
     private var statusObs: NSKeyValueObservation?
     private var itemObs: NSKeyValueObservation?
@@ -989,7 +1022,7 @@ final class EQTapContext {
     // 当前待放队列来自哪张歌单（单曲播放时清空，不覆盖最近歌单记录）
     private var currentPlaylistInfo: PlaylistInfo?
     private var currentPlaylistName = ""
-    private var pendingActivityState: CMusicActivityAttributes.ContentState?
+    private var pendingActivityState: (state: CMusicActivityAttributes.ContentState, stale: Date)?
     private var activityUpdateTask: Task<Void, Never>?
     init() {
         // 随机与循环互斥：旧版本存下的双开状态启动时清掉（保留随机）
@@ -1009,6 +1042,21 @@ final class EQTapContext {
             lyricCalibTried = [:]
         }
         registerAudioObservers()
+        // 上一进程被杀（划掉后台）时灵动岛活动不会自己结束，staleDate
+        // 之前是 nil，残留能挂几个小时。新进程启动时还没选歌，系统里
+        // 已有的活动必然是上一进程的残留，全部结束；桌面歌词快照一并清。
+        // 残留 id 记下来，syncLiveActivity 不许把正在结束的残留又领养回来
+        let leftovers = Activity<CMusicActivityAttributes>.activities
+        leftoverActivityIds = Set(leftovers.map { $0.id })
+        if !leftovers.isEmpty {
+            let empty = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil, lyric: "", coverData: nil)
+            Task {
+                for act in leftovers {
+                    await act.end(ActivityContent(state: empty, staleDate: nil), dismissalPolicy: .immediate)
+                }
+            }
+        }
+        writeWidgetSnapshot(force: true)
         applyEQ()
         // 自定义背景文件丢了（被系统清理等）就回默认，不留坏状态
         if bgMode != "default", bgURL == nil {
@@ -1113,7 +1161,7 @@ final class EQTapContext {
     }
     var lyricAdvanceIsPerSong: Bool {
         guard let id = song?.id else { return false }
-        return lyricAdvanceOverrides[id] != nil
+        return lyricCalibSegments[id] != nil || lyricAdvanceOverrides[id] != nil
     }
     static func loadLyricAdvanceOverrides() -> [String: Double] {
         guard let raw = UserDefaults.standard.dictionary(forKey: "lyricAdvanceOverrides") else { return [:] }
@@ -1123,6 +1171,16 @@ final class EQTapContext {
         }
         return out
     }
+    static func loadLyricCalibSegments() -> [String: [LyricCalibSegment]] {
+        guard let data = UserDefaults.standard.data(forKey: "lyricCalibSegments"),
+              let decoded = try? JSONDecoder().decode([String: [LyricCalibSegment]].self, from: data) else { return [:] }
+        return decoded
+    }
+    private func saveLyricCalibSegments() {
+        if let data = try? JSONEncoder().encode(lyricCalibSegments) {
+            UserDefaults.standard.set(data, forKey: "lyricCalibSegments")
+        }
+    }
     static func loadLyricCalibTried() -> [String: Double] {
         guard let raw = UserDefaults.standard.dictionary(forKey: "lyricAutoCalibTried") else { return [:] }
         var out: [String: Double] = [:]
@@ -1131,11 +1189,53 @@ final class EQTapContext {
         }
         return out
     }
-    // 设置页只读状态：已校准显示偏移值，没测出来显示校准中/未校准，不给手动调
+    // 已存校准统一读成段列表：旧版整首一个偏移 = 一段（段首 0）
+    private func storedCalibSegments(for id: String) -> [LyricCalibSegment] {
+        if let segs = lyricCalibSegments[id], !segs.isEmpty { return segs }
+        if let v = lyricAdvanceOverrides[id] { return [LyricCalibSegment(start: 0, advance: v)] }
+        return []
+    }
+    // 某句歌词所属段的提前量（点歌词落点/小组件句首换算/岛调度用）
+    func calibAdvance(atLyricTime t: Double) -> Double {
+        guard autoCalibEnabled, let id = song?.id else { return 0 }
+        let segs = storedCalibSegments(for: id)
+        guard !segs.isEmpty else { return 0 }
+        var v = segs[0].advance
+        for seg in segs where t >= seg.start { v = seg.advance }
+        return v
+    }
+    // 当前播放位置落在第几段：段界在音频时间上是段首减本段提前量
+    // （段首那句实际唱到的时刻）；段界单调夹紧，防跳变量比间奏还大
+    // 时段界倒序
+    private func calibSegmentIndex(atPlayhead p: Double) -> Int {
+        guard autoCalibEnabled, let id = song?.id else { return 0 }
+        let segs = storedCalibSegments(for: id)
+        guard segs.count > 1 else { return 0 }
+        var idx = 0
+        var threshold = segs[0].start - segs[0].advance
+        for i in 1..<segs.count {
+            threshold = max(threshold + 0.1, segs[i].start - segs[i].advance)
+            if p >= threshold { idx = i }
+        }
+        return idx
+    }
+    private func calibAdvance(atPlayhead p: Double) -> Double {
+        guard autoCalibEnabled, let id = song?.id else { return 0 }
+        let segs = storedCalibSegments(for: id)
+        guard !segs.isEmpty else { return 0 }
+        return segs[min(calibSegmentIndex(atPlayhead: p), segs.count - 1)].advance
+    }
+    // 设置页只读状态：已校准显示偏移值（分段显示每段），没测出来显示
+    // 校准中/未校准，不给手动调
     var lyricCalibStatusText: String {
         if !autoCalibEnabled { return "已关闭" }
         guard let id = song?.id else { return "未校准" }
-        if let v = lyricAdvanceOverrides[id] {
+        let segs = storedCalibSegments(for: id)
+        if segs.count > 1 {
+            let parts = segs.map { String(format: "%+.1f", $0.advance) }.joined(separator: " / ")
+            return "自动校准：分段 \(segs.count) 段（\(parts) 秒）"
+        }
+        if let v = segs.first?.advance {
             return v == 0 ? "自动校准：0 秒（已对齐）" : String(format: "自动校准：%+.1f 秒", v)
         }
         if lyricCalibTried[id] != nil || calibSeekContaminatedSongId == id { return "未校准" }
@@ -1147,74 +1247,112 @@ final class EQTapContext {
         updateCalibTarget(snap: false)
         applyLyricCalibration()
     }
-    // 重新校准当前歌曲：清掉这首已存偏移和「测不出」记录，并清掉已听包络，
-    // 接下来听到的音频重新测（不是手动调偏移）。偏移先平滑回 0。
+    // 重新校准当前歌曲：清掉这首已存偏移（分段 + 旧整首）和「测不出」
+    // 记录，并清掉已听包络，接下来听到的音频重新测（不是手动调偏移）。
+    // 偏移先平滑回 0
     func recalibrateCurrentLyric() {
         guard let id = song?.id else { return }
+        lyricCalibSegments.removeValue(forKey: id)
+        saveLyricCalibSegments()
         lyricAdvanceOverrides.removeValue(forKey: id)
         UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
         lyricCalibTried.removeValue(forKey: id)
         UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
         EQShared.clearEnv(gen: calibGen)
-        calibCandidateSongId = ""; calibCandidateAdvance = nil; calibCandidateAnchors = 0
+        calibCandidateSongId = ""; calibCandidateSegments = []; calibCandidateAnchors = 0
+        lastCalibAnchorKey = ""
         lastCalibCheckAt = .distantPast
         updateCalibTarget(snap: false)
         applyLyricCalibration()
     }
-    // 目标偏移 = 开关开时这首歌已存的校准值，否则 0。snap = 切歌直接到位；
-    // 不 snap 时由定时器平滑逼近（播放中应用不跳行）
-    private func updateCalibTarget(snap: Bool) {
-        var v: Double = 0
-        if autoCalibEnabled, let id = song?.id, let stored = lyricAdvanceOverrides[id] { v = stored }
-        lyricAdvanceTarget = v
-        if snap || !playing { lyricAdvance = v }
+    // 目标偏移 = 当前播放位置所在段的已存提前量（开关关/没存过为 0）。
+    // snap = 切歌直接到位；不 snap 时由定时器平滑逼近（播放中应用不跳行）。
+    // 切歌时传 atPlayhead 0：旧歌播放位置不能拿来定新歌的段
+    private func updateCalibTarget(snap: Bool, atPlayhead p: Double? = nil) {
+        let pos = p ?? playhead
+        lyricAdvanceTarget = calibAdvance(atPlayhead: pos)
+        calibSegmentIndexAtPlayhead = calibSegmentIndex(atPlayhead: pos)
+        if snap || !playing { lyricAdvance = lyricAdvanceTarget }
     }
     func applyLyricCalibration() {
         lastWidgetKey = ""
         syncLiveActivity()
     }
-    // 自动校准主循环（播放定时器里节流调用）：这首还没校准、歌词够多时，
-    // 用已听包络测偏移。第一次测出只记候选不应用；至少 15 秒后、锚点
-    // 又多了 2 个以上再测，两次结果差 <= 0.15 秒才存下并平滑应用
-    // （0.3.4 一次测量就永久锁定，前奏/伴奏能量一误判整首一直错）。
-    // 认真听满 2 分钟仍测不出就记「测不出」停试（宁可不校准，不可校错）。
+    // 自动校准主循环（播放定时器里节流调用）：新锚点被包络覆盖时测
+    // 一次分段偏移。第一次测出只记候选不应用；至少 15 秒后、锚点又
+    // 多了 2 个以上再测，两次段界相同且每段提前量差 <= 0.15 秒才存下
+    // 并平滑应用。已存校准也继续测：前段先测出整首偏移存下、后段
+    // 间奏跳变才出现时，要能改成分段；但只听到前段测出的单段结果
+    // 不许冲掉已存分段（见下方防覆盖）。测不出且听满 2 分钟记
+    // 「测不出」只影响状态显示，后段新锚点出现仍会再测。
     private func maybeAutoCalibrate() {
         guard autoCalibEnabled, playing, let cur = song, loadedSongId == cur.id,
-              calibSeekContaminatedSongId != cur.id,
-              lyricAdvanceOverrides[cur.id] == nil, lyricCalibTried[cur.id] == nil,
-              lyricLines.count >= 8 else { return }
+              calibSeekContaminatedSongId != cur.id, lyricLines.count >= 8 else { return }
         let now = Date()
         guard now.timeIntervalSince(lastCalibCheckAt) >= 2 else { return }
         lastCalibCheckAt = now
-        if let measured = measureAutoAdvance() {
-            if calibCandidateSongId == cur.id, let cand = calibCandidateAdvance,
-               abs(measured.advance - cand) <= 0.15,
-               now.timeIntervalSince(calibCandidateAt) >= 15,
-               measured.anchors >= calibCandidateAnchors + 2 {
-                let advance = ((measured.advance + cand) / 2 * 20).rounded() / 20
-                lyricAdvanceOverrides[cur.id] = abs(advance) < 0.2 ? 0 : advance
-                UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
-                calibCandidateSongId = ""; calibCandidateAdvance = nil; calibCandidateAnchors = 0
-                updateCalibTarget(snap: false)
-            } else if calibCandidateSongId != cur.id || calibCandidateAdvance == nil
-                        || abs(measured.advance - (calibCandidateAdvance ?? 0)) > 0.15 {
-                calibCandidateSongId = cur.id
-                calibCandidateAdvance = measured.advance
-                calibCandidateAt = now
-                calibCandidateAnchors = measured.anchors
+        let anchors = coveredCalibAnchors()
+        let key = cur.id + "|" + String(anchors.count)
+        guard key != lastCalibAnchorKey else { return }
+        lastCalibAnchorKey = key
+        guard let measured = measureAutoCalibSegments(anchors: anchors) else {
+            if storedCalibSegments(for: cur.id).isEmpty, playhead >= 120,
+               EQShared.envCoveredBins(gen: calibGen) >= 1200 {
+                lyricCalibTried[cur.id] = now.timeIntervalSince1970
+                UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
             }
             return
         }
-        if playhead >= 120, EQShared.envCoveredBins(gen: calibGen) >= 1200 {
-            lyricCalibTried[cur.id] = now.timeIntervalSince1970
-            UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
+        let stored = storedCalibSegments(for: cur.id)
+        if calibSegmentsMatch(measured, stored, advanceTol: 0.25, boundaryTol: 5) {
+            calibCandidateSongId = ""; calibCandidateSegments = []; calibCandidateAnchors = 0
+            return
         }
+        // 防只听到前段就覆盖已存分段：新结果段数没变多时，必须已听到
+        // 已存最后一段界之后至少 4 个锚点才许改（重播时前段测出的
+        // 单段结果不能把后段分段冲掉，唱到后段又错）
+        if stored.count > 1, measured.count <= stored.count, let lastSeg = stored.last {
+            let after = anchors.filter { $0 >= lastSeg.start }.count
+            if after < 4 { return }
+        }
+        // 已存整首一段时，锚点太少测出的不同单段值不许覆盖（前奏几句
+        // 测的和整首测的不是一回事）；测出分段则不受此限
+        if stored.count == 1, measured.count == 1, anchors.count < 12 { return }
+        if calibCandidateSongId == cur.id,
+           calibSegmentsMatch(measured, calibCandidateSegments, advanceTol: 0.15, boundaryTol: 0.01),
+           now.timeIntervalSince(calibCandidateAt) >= 15,
+           anchors.count >= calibCandidateAnchors + 2 {
+            lyricCalibSegments[cur.id] = measured
+            saveLyricCalibSegments()
+            lyricAdvanceOverrides.removeValue(forKey: cur.id)
+            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+            lyricCalibTried.removeValue(forKey: cur.id)
+            UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
+            calibCandidateSongId = ""; calibCandidateSegments = []; calibCandidateAnchors = 0
+            updateCalibTarget(snap: false)
+            applyLyricCalibration()
+        } else if calibCandidateSongId != cur.id
+                    || !calibSegmentsMatch(measured, calibCandidateSegments, advanceTol: 0.15, boundaryTol: 0.01) {
+            calibCandidateSongId = cur.id
+            calibCandidateSegments = measured
+            calibCandidateAt = now
+            calibCandidateAnchors = anchors.count
+        }
+    }
+    private func calibSegmentsMatch(_ a: [LyricCalibSegment], _ b: [LyricCalibSegment],
+                                    advanceTol: Double, boundaryTol: Double) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return false }
+        for i in a.indices {
+            if abs(a[i].advance - b[i].advance) > advanceTol { return false }
+            if abs(a[i].start - b[i].start) > boundaryTol { return false }
+        }
+        return true
     }
     // 锚点句：句首前确有停顿的句子（首句，或上一句有已知唱完时刻且
     // 隔了 1 秒以上），这类句子的人声进入在能量包络上最可测；制作
     // 信息行不算锚点。上一句唱完时刻未知时不用「句首间隔 >= 6 秒」
-    // 猜停顿：长句可能一直唱到下一句句首，那种锚点测的是句中能量，
-    // 是 0.3.4 校错的来源之一。句首太靠前（<2.5 秒）不用。
+    // 猜停顿：长句可能一直唱到下一句句首，那种锚点测的是句中能量。
+    // 句首太靠前（<2.5 秒）不用
     private func lyricAnchorTimes() -> [Double] {
         var out: [Double] = []
         var prev: LyricLine? = nil
@@ -1236,40 +1374,45 @@ final class EQTapContext {
         }
         return out
     }
-    // 能量对齐打分：候选偏移 d = 人声实际进入时刻 - 歌词句首时刻，范围
-    // -2...+2 秒步长 0.1（超过 2 秒是版本不一致，不是恒定偏移，不在这里
-    // 猜）。对每个锚点算句首后 0.4 秒与句首前 0.5 秒的人声带能量差
-    // （dB，单锚点夹幅防一声巨响主导），加权平均并对 |d| 惩罚（同分
-    // 偏向 0）。置信度门槛全过才返回提前量 advance = -d 和锚点数：
-    // 锚点 >= 8 且时间跨度 >= 45 秒（不许只靠前奏几句定整首）、锚点
-    // 间隔 >= 5 秒（不重复数同一乐句）、最佳平均上升 >= 3.2dB、比
-    // 次峰（0.5 秒外）高 >= 1.4dB、偏移明显时比 d = 0 高 >= 1.4dB、
-    // >= 75% 锚点在最佳偏移处确有上升、前后两半锚点各自的最佳偏移
-    // 都在整体最佳 0.3 秒内且上升够（防前半首对、后半首漂移的版本
-    // 错位被平均成一个假偏移）。锚点要求候选范围全程包络覆盖。
-    private func measureAutoAdvance() -> (advance: Double, anchors: Int)? {
+    // 包络已完整覆盖候选偏移范围（-3...+3 秒）的锚点，间隔 >= 5 秒
+    // （不重复数同一乐句）
+    private func coveredCalibAnchors() -> [Double] {
         let gen = calibGen
-        guard gen != 0 else { return nil }
+        guard gen != 0 else { return [] }
         var anchors: [Double] = []
         for t in lyricAnchorTimes() {
             if let last = anchors.last, t - last < 5 { continue }
-            let lo = Int(((t - 2.45) * 10).rounded())
-            let hi = Int(((t + 2.35) * 10).rounded())
+            let lo = Int(((t - 3.45) * 10).rounded())
+            let hi = Int(((t + 3.35) * 10).rounded())
             var covered = true
             for bin in lo...hi where EQShared.envDB(bin: bin, gen: gen) == nil { covered = false; break }
             if covered { anchors.append(t) }
         }
-        guard anchors.count >= 8, let first = anchors.first, let last = anchors.last,
-              last - first >= 45 else { return nil }
-        // rises[候选][锚点]：前后半一致性检查要按锚点拆分复用
+        return anchors
+    }
+    // 分段能量对齐：候选偏移 d = 人声实际进入时刻 - 歌词句首时刻，
+    // 范围 -3...+3 秒步长 0.1，提前量 advance = -d。对每个锚点算
+    // 句首后 0.4 秒与句首前 0.5 秒的人声带能量差（dB，单锚点夹幅
+    // 防一声巨响主导）。一段锚点的测量门槛：最佳平均上升扣 |d| 惩罚
+    // 后 >= 3.2dB、比次峰（0.5 秒外）高 >= 1.4dB、偏移明显时比
+    // d = 0 高 >= 1.4dB、>= 75% 锚点确有上升。在锚点序列上找最优
+    // 分段（最多 3 段，每段 >= 4 个锚点且跨度 >= 15 秒，相邻段提前量
+    // 差 >= 0.4 秒）：分段的加权平均上升要比整段测高 0.8dB 以上才
+    // 接受分段（防正常歌被硬拆）；整首一段时沿用旧严格门槛（锚点
+    // >= 8、跨度 >= 45 秒、前后两半一致、正提前量封顶 0.6 秒——
+    // 句首前鼓点最容易被测成人声提前）。分段的每段提前量不封顶
+    // 0.6：间奏剪短时后段人声确实比歌词早几秒，靠段间跳变 + 两次
+    // 测量一致防误判。
+    private func measureAutoCalibSegments(anchors: [Double]) -> [LyricCalibSegment]? {
+        let gen = calibGen
+        guard gen != 0, anchors.count >= 8,
+              let first = anchors.first, let last = anchors.last, last - first >= 35 else { return nil }
         var rises: [[Double]] = []
-        var scores: [Double] = []
-        var fracs: [Double] = []
-        for i in 0...40 {
-            let d = -2 + Double(i) * 0.1
+        var prefix: [[Double]] = []
+        for i in 0...60 {
+            let d = -3 + Double(i) * 0.1
             var row: [Double] = []
-            var total: Double = 0
-            var risen = 0
+            var pref: [Double] = [0]
             for t in anchors {
                 let center = Int(((t + d) * 10).rounded())
                 var post: Double = 0
@@ -1278,53 +1421,141 @@ final class EQTapContext {
                 for bin in (center - 5)...(center - 1) { pre += EQShared.envDB(bin: bin, gen: gen) ?? -70 }
                 let rise = min(14, max(-8, post / 4 - pre / 5))
                 row.append(rise)
-                total += rise
-                if rise > 1 { risen += 1 }
+                pref.append(pref[pref.count - 1] + rise)
             }
             rises.append(row)
-            scores.append(total / Double(anchors.count) - 0.4 * abs(d))
-            fracs.append(Double(risen) / Double(anchors.count))
+            prefix.append(pref)
         }
-        var best = 0
-        for i in scores.indices where scores[i] > scores[best] { best = i }
-        let bestD = -2 + Double(best) * 0.1
-        let bestScore = scores[best]
-        var second = -Double.infinity
-        for i in scores.indices where abs(Double(i - best)) >= 5 {
-            if scores[i] > second { second = scores[i] }
-        }
-        guard bestScore >= 3.2, bestScore - second >= 1.4, fracs[best] >= 0.75 else { return nil }
-        if abs(bestD) > 0.2, bestScore - scores[20] < 1.4 { return nil }
-        // 前后两半各自的最佳偏移必须和整体一致，且在整体最佳处上升够
-        let half = anchors.count / 2
-        for range in [0..<half, half..<anchors.count] {
-            var halfBest = 0
-            var halfBestScore = -Double.infinity
-            for i in scores.indices {
-                let d = -2 + Double(i) * 0.1
-                let avg = range.reduce(0.0) { $0 + rises[i][$1] } / Double(range.count)
-                    - 0.4 * abs(d)
-                if avg > halfBestScore { halfBestScore = avg; halfBest = i }
+        var measureCache: [Int: CalibSegMeasure] = [:]
+        var measureFailed: Set<Int> = []
+        func segMeasure(_ lo: Int, _ hi: Int) -> CalibSegMeasure? {
+            let cacheKey = lo * 1000 + hi
+            if let hit = measureCache[cacheKey] { return hit }
+            if measureFailed.contains(cacheKey) { return nil }
+            let n = hi - lo
+            var result: CalibSegMeasure? = nil
+            if n >= 4 {
+                var scores: [Double] = []
+                var avgs: [Double] = []
+                for i in 0...60 {
+                    let d = -3 + Double(i) * 0.1
+                    let avg = (prefix[i][hi] - prefix[i][lo]) / Double(n)
+                    avgs.append(avg)
+                    scores.append(avg - 0.4 * abs(d))
+                }
+                var best = 0
+                for i in scores.indices where scores[i] > scores[best] { best = i }
+                let bestD = -3 + Double(best) * 0.1
+                var second = -Double.infinity
+                for i in scores.indices where abs(i - best) >= 5 {
+                    if scores[i] > second { second = scores[i] }
+                }
+                var risen = 0
+                for j in lo..<hi where rises[best][j] > 1 { risen += 1 }
+                if scores[best] >= 3.2, scores[best] - second >= 1.4,
+                   Double(risen) / Double(n) >= 0.75,
+                   abs(bestD) <= 0.2 || scores[best] - scores[30] >= 1.4 {
+                    var refined = bestD
+                    if best > 0, best < 60 {
+                        let denom = scores[best - 1] - 2 * scores[best] + scores[best + 1]
+                        if denom < 0 {
+                            let delta = 0.5 * (scores[best - 1] - scores[best + 1]) / denom * 0.1
+                            refined = bestD + min(0.1, max(-0.1, delta))
+                        }
+                    }
+                    var advance = (-refined * 20).rounded() / 20
+                    if abs(advance) < 0.2 { advance = 0 }
+                    result = CalibSegMeasure(lo: lo, hi: hi,
+                                             advance: min(3, max(-3, advance)),
+                                             avgRise: avgs[best], bestIndex: best)
+                }
             }
-            let halfAtBest = range.reduce(0.0) { $0 + rises[best][$1] } / Double(range.count)
-            if abs(Double(halfBest - best)) > 3 || halfAtBest < 2.2 { return nil }
+            if let result = result { measureCache[cacheKey] = result } else { measureFailed.insert(cacheKey) }
+            return result
         }
-        // 峰顶抛物线插值细化到 0.05 秒粒度
-        var refined = bestD
-        if best > 0, best < 40 {
-            let denom = scores[best - 1] - 2 * scores[best] + scores[best + 1]
-            if denom < 0 {
-                let delta = 0.5 * (scores[best - 1] - scores[best + 1]) / denom * 0.1
-                refined = bestD + min(0.1, max(-0.1, delta))
+        var explainCache: [Int: (segs: [CalibSegMeasure], avg: Double)] = [:]
+        var explainFailed: Set<Int> = []
+        func explain(_ lo: Int, _ hi: Int, _ budget: Int) -> (segs: [CalibSegMeasure], avg: Double)? {
+            let cacheKey = (lo * 1000 + hi) * 10 + budget
+            if let hit = explainCache[cacheKey] { return hit }
+            if explainFailed.contains(cacheKey) { return nil }
+            var bestSplit: (segs: [CalibSegMeasure], avg: Double)? = nil
+            if budget >= 2, hi - lo >= 8 {
+                for splitAt in (lo + 4)...(hi - 4) {
+                    if anchors[splitAt - 1] - anchors[lo] < 15 { continue }
+                    if anchors[hi - 1] - anchors[splitAt] < 15 { continue }
+                    for leftBudget in 1..<budget {
+                        guard let left = explain(lo, splitAt, leftBudget),
+                              let right = explain(splitAt, hi, budget - leftBudget) else { continue }
+                        let segs = left.segs + right.segs
+                        var jumpOK = true
+                        for i in 1..<segs.count where abs(segs[i].advance - segs[i - 1].advance) < 0.4 { jumpOK = false }
+                        if !jumpOK { continue }
+                        let avg = segs.reduce(0.0) { $0 + $1.avgRise * Double($1.hi - $1.lo) } / Double(hi - lo)
+                        if bestSplit == nil || avg > (bestSplit?.avg ?? -Double.infinity) {
+                            bestSplit = (segs: segs, avg: avg)
+                        }
+                    }
+                }
             }
+            let base = segMeasure(lo, hi)
+            var result: (segs: [CalibSegMeasure], avg: Double)? = nil
+            if let split = bestSplit, base == nil || split.avg >= (base?.avgRise ?? 0) + 0.8 {
+                result = split
+            } else if let base = base {
+                result = (segs: [base], avg: base.avgRise)
+            } else {
+                result = bestSplit
+            }
+            if let result = result { explainCache[cacheKey] = result } else { explainFailed.insert(cacheKey) }
+            return result
         }
-        var advance = (-refined * 20).rounded() / 20
-        // 0.2 秒内的偏移在测量误差里，不动它，按已对齐记 0
-        if abs(advance) < 0.2 { advance = 0 }
-        // 正提前量（歌词比人声先亮）最容易被伴奏鼓点骗出来：句首前的
-        // 鼓点上升会被测成人声提前，存下来整首歌词偏快。正值封顶 0.6 秒，
-        // 负值（人声晚于歌词）保留 -2 秒范围
-        return (min(0.6, max(-2, advance)), anchors.count)
+        guard let explained = explain(0, anchors.count, 3) else { return nil }
+        if explained.segs.count == 1 {
+            guard last - first >= 45, let only = explained.segs.first else { return nil }
+            let half = anchors.count / 2
+            for range in [0..<half, half..<anchors.count] {
+                var halfBest = 0
+                var halfBestScore = -Double.infinity
+                for i in 0...60 {
+                    let d = -3 + Double(i) * 0.1
+                    let avg = (prefix[i][range.upperBound] - prefix[i][range.lowerBound]) / Double(range.count)
+                        - 0.4 * abs(d)
+                    if avg > halfBestScore { halfBestScore = avg; halfBest = i }
+                }
+                let halfAtBest = (prefix[only.bestIndex][range.upperBound] - prefix[only.bestIndex][range.lowerBound]) / Double(range.count)
+                if abs(halfBest - only.bestIndex) > 3 || halfAtBest < 2.2 { return nil }
+            }
+            return [LyricCalibSegment(start: 0, advance: min(0.6, max(-3, only.advance)))]
+        }
+        var out: [LyricCalibSegment] = []
+        for (i, seg) in explained.segs.enumerated() {
+            var start: Double = 0
+            if i > 0 {
+                start = calibBoundaryTime(prevAnchor: anchors[seg.lo - 1], splitAnchor: anchors[seg.lo])
+                if let prev = out.last, start <= prev.start { start = anchors[seg.lo] }
+            }
+            out.append(LyricCalibSegment(start: start, advance: seg.advance))
+        }
+        return out
+    }
+    // 段界落在间奏之后的第一句：两个锚点之间找歌词时间轴上最大的
+    // 空档，空档后那句就是新段段首（偏移跳变发生在间奏里）；没有
+    // 明显空档就用新段第一个锚点句首
+    private func calibBoundaryTime(prevAnchor: Double, splitAnchor: Double) -> Double {
+        var bestGap: Double = 0
+        var boundary = splitAnchor
+        var prev: LyricLine? = nil
+        for line in lyricLines {
+            if let p = prev, line.time > prevAnchor, line.time <= splitAnchor {
+                var prevEnd = p.time
+                if p.end > p.time, p.end < line.time { prevEnd = p.end }
+                let gap = line.time - prevEnd
+                if gap > bestGap { bestGap = gap; boundary = line.time }
+            }
+            prev = line
+        }
+        return bestGap >= 1 ? boundary : splitAnchor
     }
     static let lyricColorPresets: [LyricColorPreset] = [
         LyricColorPreset(name: "翠绿", hex: "34D399"),
@@ -1462,8 +1693,11 @@ final class EQTapContext {
             if force { WidgetCenter.shared.reloadTimelines(ofKind: "CMusicLyricsWidget") }
             return
         }
+        let segKey = autoCalibEnabled
+            ? storedCalibSegments(for: cur.id).map { String(format: "%.1f:%+.2f", $0.start, $0.advance) }.joined(separator: ",")
+            : "off"
         let key = [cur.id, playing ? "1" : "0", String(lyricLines.count),
-                   String(format: "%.2f", lyricAdvance), String(format: "%.4f", lyricScale),
+                   segKey, String(format: "%.4f", lyricScale),
                    coverColors.joined(separator: ",")].joined(separator: "|")
         // 歌词逐句变化不重写（小组件已按时间轴预排）；只有切歌/暂停/恢复/
         // 歌词加载完/拖进度（playhead 和预期差 >2.5 秒）才重写，省系统刷新额度
@@ -1473,12 +1707,17 @@ final class EQTapContext {
         lastWidgetKey = key
         lastWidgetBaseDate = Date().timeIntervalSince1970
         lastWidgetBasePlayhead = playhead
+        // 小组件按真实播放时间查句：句首先减所属段的校准提前量，
+        // 和 App 内亮起时刻一致（分段后每句减自己那段的）
+        var widgetLines: [[String: Any]] = []
+        for line in lyricLines {
+            widgetLines.append(["t": max(0, line.time - calibAdvance(atLyricTime: line.time)), "x": line.text])
+        }
         let snap: [String: Any] = [
             "title": cur.title, "artist": cur.artist, "playing": playing,
             "baseDate": Date().timeIntervalSince1970, "basePlayhead": playhead,
             "duration": duration, "colors": coverColors.isEmpty ? cur.colors : coverColors,
-            // 小组件按真实播放时间查句：句首先减校准提前量，和 App 内亮起时刻一致
-            "lines": lyricLines.map { ["t": max(0, $0.time - lyricAdvance), "x": $0.text] },
+            "lines": widgetLines,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: snap) {
             suite?.set(data, forKey: "widgetSnapshot")
@@ -1489,6 +1728,11 @@ final class EQTapContext {
     // 所有播放按钮和灵动岛都读 playing，不许假装在播
     private func registerAudioObservers() {
         let nc = NotificationCenter.default
+        // 进程要终止时结束灵动岛活动（划掉后台时系统不保证回调，
+        // 这只是多一层；真正的兜底是 staleDate + 启动清残留）
+        nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.endLiveActivity() }
+        }
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
             let optRaw = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
@@ -2192,17 +2436,17 @@ final class EQTapContext {
         if total > 0 { seekToTime(progress * total) }
         syncLiveActivity()
     }
-    // 点歌词跳到该句并播放。落点和显示判定同一口径：校准提前量下该句在
-    // line.time - advance 时亮起，点它就跳到那个真实时间，听到和亮起是
-    // 同一句（只减一次，不叠加；高亮判定是 playhead + advance）。
-    // 用平滑逼近的终值 lyricAdvanceTarget 而不是途中的 lyricAdvance，
-    // 免得落点按旧值算、高亮随后平滑到新值，两边差出一段
+    // 点歌词跳到该句并播放。落点和显示判定同一口径：该句在
+    // line.time - 所属段提前量 时亮起，点它就跳到那个真实时间，听到
+    // 和亮起是同一句（只减一次，不叠加；高亮判定是 playhead + 当前
+    // 段提前量）。用已存段值而不是平滑途中的 lyricAdvance，免得落点
+    // 按旧值算、高亮随后平滑到新值，两边差出一段
     func seekToLyric(_ line: LyricLine) {
         let key = (song?.id ?? "") + "|" + String(line.id)
         if key == lastLyricSeekKey, Date().timeIntervalSince(lastLyricSeekAt) < 0.6 { return }
         lastLyricSeekKey = key
         lastLyricSeekAt = Date()
-        seekToTime(line.time - lyricAdvanceTarget)
+        seekToTime(line.time - calibAdvance(atLyricTime: line.time))
     }
     func seekToTime(_ t: Double) {
         guard let cur = song else { return }
@@ -2436,6 +2680,19 @@ final class EQTapContext {
                     s.clock.seconds = t
                     if s.duration > 0 { s.progress = min(1, t / s.duration) }
                 }
+                // 分段校准：播放跨过段界（间奏后偏移跳变）直接切新段
+                // 提前量，不平滑（平滑会让新段开头几秒又偏回去）；新测出
+                // 校准应用时才平滑逼近。seek 在飞时不切段，落稳后下一
+                // tick 按真实位置切
+                if !s.seekInFlight, t.isFinite {
+                    let segIdx = s.calibSegmentIndex(atPlayhead: t)
+                    s.lyricAdvanceTarget = s.calibAdvance(atPlayhead: t)
+                    if segIdx != s.calibSegmentIndexAtPlayhead {
+                        s.calibSegmentIndexAtPlayhead = segIdx
+                        s.lyricAdvance = s.lyricAdvanceTarget
+                        s.applyLyricCalibration()
+                    }
+                }
                 // 校准偏移平滑逼近目标（0.5 秒/秒）：播放中测出/清掉偏移时
                 // 歌词判定渐进移动，不跳行闪烁；到位后同步岛/小组件同口径
                 if abs(s.lyricAdvance - s.lyricAdvanceTarget) > 0.001 {
@@ -2466,6 +2723,12 @@ final class EQTapContext {
                 // seek 在飞时 playhead 可能已报目标值：岛歌词和自动切歌
                 // 都等落稳，不抢跑（落稳回调会 syncLiveActivity）
                 if !s.seekInFlight, s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
+                // 灵动岛心跳：30 秒同步一次刷新 staleDate。App 被杀后
+                // 没人刷新，75 秒后岛上信息自动清空，不残留旧歌
+                if !s.seekInFlight, Date().timeIntervalSince(s.lastActivityHeartbeatAt) >= 30 {
+                    s.lastActivityHeartbeatAt = Date()
+                    s.syncLiveActivity()
+                }
                 if !s.seekInFlight, let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0 {
                     // 过渡开着就提前过渡时长切下一首，两首重叠淡入淡出；
                     // 顺序播放最后一首不提前切，播完正常停
@@ -2478,7 +2741,7 @@ final class EQTapContext {
     }
     func refreshLyrics() {
         // 切歌：校准偏移直接切到这首已存的值（没存过为 0，播放中自动测）
-        updateCalibTarget(snap: true)
+        updateCalibTarget(snap: true, atPlayhead: 0)
         lastCalibCheckAt = .distantPast
         guard let cur = song else { setLyricBase([]); lyricMsg = ""; return }
         if let cached = lyricCache[cur.id] {
@@ -2604,6 +2867,7 @@ final class EQTapContext {
         writeWidgetSnapshot()
         guard let cur = song else { endLiveActivity(); return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        lastActivityHeartbeatAt = Date()
         let now = playhead
         let liveProgress = duration > 0 ? min(1, max(0, now / duration)) : progress
         var end: Date? = nil
@@ -2611,6 +2875,11 @@ final class EQTapContext {
             let remain = max(0, duration - now)
             if remain > 0 { end = Date().addingTimeInterval(remain) }
         }
+        // staleDate 不能是 nil：App 被杀（划掉后台）后没人结束活动，
+        // nil 时残留能挂几个小时。播放中 75 秒后变 stale（心跳 30 秒
+        // 刷新，正常播放不会误 stale），暂停 15 分钟；变 stale 后
+        // 小组件把岛上信息清空（见 CMusicWidget 的 isStale 处理）
+        let stale = Date().addingTimeInterval(playing ? 75 : 900)
         // 悬浮歌词关掉时灵动岛/锁屏不发歌词（只留歌名歌手和控制按钮）；
         // lastSentLyric 仍记真实当前句，免得定时器每换一句就白同步一次
         let rawLyric = lyricOverride ?? currentLyric
@@ -2618,19 +2887,33 @@ final class EQTapContext {
         let lyric = floatingLyrics ? rawLyric : ""
         let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb)
         scheduleLyricSync(after: scheduleAfter)
-        if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
+        // 只领养本进程的活动：启动时上一进程的残留正在结束，不许领养；
+        // 多余的活动（残留/重复请求）全部结束，只留一个
+        let acts = Activity<CMusicActivityAttributes>.activities
+        // 手里活动已被系统/用户结束时别一直更新死活动，重新领养/请求
+        if let curAct = liveActivity, !acts.contains(where: { $0.id == curAct.id }) {
+            liveActivity = nil
+        }
+        if liveActivity == nil {
+            liveActivity = acts.first { !leftoverActivityIds.contains($0.id) }
+        }
+        for act in acts where act.id != liveActivity?.id && !endingActivityIds.contains(act.id) {
+            endingActivityIds.insert(act.id)
+            let empty = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil, lyric: "", coverData: nil)
+            Task { await act.end(ActivityContent(state: empty, staleDate: nil), dismissalPolicy: .immediate) }
+        }
         guard let act = liveActivity else {
-            liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: nil, relevanceScore: 100), pushType: nil)
+            liveActivity = try? Activity.request(attributes: CMusicActivityAttributes(), content: ActivityContent(state: state, staleDate: stale, relevanceScore: 100), pushType: nil)
             return
         }
         // 切歌/暂停/歌词变化都同步走到这里立即推送；更新串行合并，
         // 只发最新状态，旧状态不许后到覆盖新歌（那是灵动岛延迟/串歌的来源之一）
-        pendingActivityState = state
+        pendingActivityState = (state: state, stale: stale)
         guard activityUpdateTask == nil else { return }
         activityUpdateTask = Task { [weak self] in
             while let self = self, let latest = self.pendingActivityState {
                 self.pendingActivityState = nil
-                await act.update(ActivityContent(state: latest, staleDate: nil, relevanceScore: 100))
+                await act.update(ActivityContent(state: latest.state, staleDate: latest.stale, relevanceScore: 100))
             }
             self?.activityUpdateTask = nil
         }
@@ -2642,10 +2925,18 @@ final class EQTapContext {
         lyricTask?.cancel(); lyricTask = nil
         guard floatingLyrics, playing, duration > 0, !lyricLines.isEmpty else { return }
         let now = playhead
-        guard now.isFinite,
-              let next = lyricLines.first(where: { $0.time > max(now + lyricAdvance, after) + 0.03 }) else { return }
+        guard now.isFinite else { return }
+        // 下一句按它所属段的提前量换算成音频时刻（分段后每句减自己
+        // 那段的）；after 是已预发那句的音频时刻，跳过它防重复发
+        var next: LyricLine? = nil
+        var nextAudio: Double = 0
+        for line in lyricLines {
+            let audio = line.time - calibAdvance(atLyricTime: line.time)
+            if audio > max(now, after) + 0.03 { next = line; nextAudio = audio; break }
+        }
+        guard let nextLine = next else { return }
         let lead = 0.12
-        let delay = max(0.01, next.time - lyricAdvance - lead - now)
+        let delay = max(0.01, nextAudio - lead - now)
         let targetId = song?.id
         lyricTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -2655,7 +2946,7 @@ final class EQTapContext {
                 self.syncLiveActivity()
                 return
             }
-            self.syncLiveActivity(lyricOverride: next.text, scheduleAfter: next.time)
+            self.syncLiveActivity(lyricOverride: nextLine.text, scheduleAfter: nextAudio)
         }
     }
     func endLiveActivity() {
@@ -2663,11 +2954,18 @@ final class EQTapContext {
         writeWidgetSnapshot(force: true)
         pendingActivityState = nil; activityUpdateTask?.cancel(); activityUpdateTask = nil
         lyricTask?.cancel(); lyricTask = nil
-        if liveActivity == nil { liveActivity = Activity<CMusicActivityAttributes>.activities.first }
-        guard let act = liveActivity else { return }
         liveActivity = nil
+        // 结束全部活动，不只第一个：残留/重复的活动留一个，划掉后台
+        // 后岛上就还有旧歌信息
+        let acts = Activity<CMusicActivityAttributes>.activities
+        guard !acts.isEmpty else { return }
+        for act in acts { endingActivityIds.insert(act.id) }
         let state = CMusicActivityAttributes.ContentState(title: "", artist: "", album: "", colors: [], playing: false, progress: 0, endDate: nil, lyric: "", coverData: nil)
-        Task { await act.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate) }
+        Task {
+            for act in acts {
+                await act.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .immediate)
+            }
+        }
     }
     func toggleFav(_ s: Song) {
         if favorites.contains(s.id) {
