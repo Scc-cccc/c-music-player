@@ -333,6 +333,63 @@ enum EQShared {
     }()
     static var level: Float { levelPtr.pointee }
     static var levelStamp: Double { levelStampPtr.pointee }
+    // 歌词自动校准的人声能量包络：0.1 秒一个 bin，覆盖 15 分钟。音频线程在
+    // tap 里按媒体时间（timeRange，不是墙钟，seek 后自动对齐）写人声频段
+    // 均方功率，主线程读出来和歌词句首做相关对齐。每个 bin 带代次标记：
+    // 切歌换代次，旧歌（含 Crossfade 淡出层）的能量不会记到新歌头上，
+    // 也不用清数组。同样裸指针，音频线程不分配、不加锁。
+    static let envCapacity = 9000
+    static let envPowerPtr: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: envCapacity)
+        p.initialize(repeating: 0, count: envCapacity)
+        return p
+    }()
+    static let envCountPtr: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: envCapacity)
+        p.initialize(repeating: 0, count: envCapacity)
+        return p
+    }()
+    static let envGenPtr: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: envCapacity)
+        p.initialize(repeating: 0, count: envCapacity)
+        return p
+    }()
+    static let activeGenPtr: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        p.initialize(to: 0)
+        return p
+    }()
+    static var activeGen: Int32 { activeGenPtr.pointee }
+    static func setActiveGen(_ gen: Int32) { activeGenPtr.pointee = gen }
+    // 音频线程调用：只有当前歌的 tap 能写，淡出层/旧 item 的 tap 直接丢弃
+    static func writeEnv(gen: Int32, time: Double, power: Float) {
+        guard gen != 0, gen == activeGenPtr.pointee, time.isFinite, time >= 0 else { return }
+        let bin = Int(time * 10)
+        guard bin < envCapacity else { return }
+        if envGenPtr[bin] != gen {
+            envGenPtr[bin] = gen
+            envPowerPtr[bin] = power
+            envCountPtr[bin] = 1
+        } else {
+            envPowerPtr[bin] += power
+            envCountPtr[bin] += 1
+        }
+    }
+    // 主线程读：bin 的人声能量 dB，没覆盖到（没播过/seek 跳过/旧代次）返回 nil
+    static func envDB(bin: Int, gen: Int32) -> Double? {
+        guard bin >= 0, bin < envCapacity, envGenPtr[bin] == gen, envCountPtr[bin] > 0 else { return nil }
+        let mean = Double(envPowerPtr[bin]) / Double(envCountPtr[bin])
+        return max(-70, 10 * log10(max(mean, 0.000000001)))
+    }
+    static func envCoveredBins(gen: Int32) -> Int {
+        var n = 0
+        for bin in 0..<envCapacity where envGenPtr[bin] == gen && envCountPtr[bin] > 0 { n += 1 }
+        return n
+    }
+    // 重新校准时清掉当前代次包络，逼着用新听到的音频重新算，不拿旧数据算出同一个结果
+    static func clearEnv(gen: Int32) {
+        for bin in 0..<envCapacity where envGenPtr[bin] == gen { envGenPtr[bin] = 0; envCountPtr[bin] = 0 }
+    }
     // 音频线程调用：RMS 转 dB 再映射到 0...1（-45dB 以下算静音，-5dB 左右拉满），
     // 涨得快（跟鼓点）、落得慢（不抖），波浪起伏才跟得上节奏又不毛躁
     static func publishLevel(rms: Float) {
@@ -358,6 +415,9 @@ enum EQShared {
 }
 
 final class EQTapContext {
+    // 这个 tap 属于哪一代播放项（歌词自动校准包络归属 + 波浪电平归属）：
+    // Crossfade 时旧歌 tap 代次不是当前代次，它的能量/电平一律不记
+    var calibGen: Int32 = 0
     var sampleRate: Double = 44100
     var channels: Int = 2
     var interleaved = true
@@ -381,9 +441,19 @@ final class EQTapContext {
     private var apOff: [Int] = []
     private var apLen: [Int] = []
     private var apIdx: [Int] = []
+    // 人声频段（约 250Hz-3.4kHz）一阶高通+低通状态，自动校准包络用：
+    // 全频 RMS 被鼓/贝斯主导，人声进入不明显；人声带能量在句首的上升才可测
+    private var hpAlpha: Float = 0.966
+    private var lpAlpha: Float = 0.38
+    private var hpPrevIn: Float = 0
+    private var hpPrevOut: Float = 0
+    private var lpPrevOut: Float = 0
     func prepare(format: UnsafePointer<AudioStreamBasicDescription>) {
         let f = format.pointee
         sampleRate = f.mSampleRate > 0 ? f.mSampleRate : 44100
+        hpAlpha = Float(1 / (1 + 2 * Double.pi * 250 / sampleRate))
+        lpAlpha = Float(1 - exp(-2 * Double.pi * 3400 / sampleRate))
+        hpPrevIn = 0; hpPrevOut = 0; lpPrevOut = 0
         channels = max(1, Int(f.mChannelsPerFrame))
         interleaved = (f.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) == 0
         state = [Float](repeating: 0, count: channels * EQShared.bandCount * 4)
@@ -507,47 +577,72 @@ final class EQTapContext {
         }
         return (l, r)
     }
-    // 算这一块音频的 RMS 电平喂给波浪进度条。独立于均衡处理：音效关掉或
-    // 原声（flat）时 process 会提前透传，但电平照样要报，波浪才不会停。
-    // 抽样算（最多约 512 个采样点）控住音频线程开销，只看前两个声道。
-    private func meter(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
+    // 算这一块音频的电平：全频 RMS 喂波浪进度条，人声频段均方功率按媒体
+    // 时间写进自动校准包络。独立于均衡处理：音效关掉或原声（flat）时
+    // process 会提前透传，但电平/包络照样要报；包络取 EQ 前的原声，
+    // 换音效预设不影响校准。逐帧算（一块最多几千帧，音频线程开销可忽略），
+    // 只看前两个声道。startTime 是这块音频在媒体时间轴上的起点（tap 的
+    // timeRange），负数 = 拿不到时间，这块就不进包络。
+    private func vocalPower(_ x: Float) -> Float {
+        let hp = hpAlpha * (hpPrevOut + x - hpPrevIn)
+        hpPrevIn = x
+        hpPrevOut = hp
+        lpPrevOut += lpAlpha * (hp - lpPrevOut)
+        return lpPrevOut * lpPrevOut
+    }
+    private func meter(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>, startTime: Double) {
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
-        let step = max(1, frames / 512)
         var sum: Float = 0
         var count = 0
+        var vocalSum: Float = 0
         if interleaved, abl.count == 1 {
             let chs = max(1, Int(abl[0].mNumberChannels))
             guard let data = abl[0].mData else { return }
             let ptr = data.assumingMemoryBound(to: Float.self)
-            var frame = 0
-            while frame < frames {
+            for frame in 0..<frames {
                 let base = frame * chs
-                sum += ptr[base] * ptr[base]
+                let l = ptr[base]
+                let r = chs >= 2 ? ptr[base + 1] : l
+                sum += l * l
                 count += 1
                 if chs >= 2 {
-                    sum += ptr[base + 1] * ptr[base + 1]
+                    sum += r * r
                     count += 1
                 }
-                frame += step
+                vocalSum += vocalPower((l + r) * 0.5)
             }
         } else {
-            for ch in 0..<min(2, abl.count) {
-                guard let data = abl[ch].mData else { continue }
-                let ptr = data.assumingMemoryBound(to: Float.self)
-                var frame = 0
-                while frame < frames {
-                    sum += ptr[frame] * ptr[frame]
+            guard abl.count >= 1, let data0 = abl[0].mData else { return }
+            let ptr0 = data0.assumingMemoryBound(to: Float.self)
+            var ptr1: UnsafeMutablePointer<Float>? = nil
+            if abl.count >= 2, let data1 = abl[1].mData {
+                ptr1 = data1.assumingMemoryBound(to: Float.self)
+            }
+            for frame in 0..<frames {
+                let l = ptr0[frame]
+                let r = ptr1?[frame] ?? l
+                sum += l * l
+                count += 1
+                if ptr1 != nil {
+                    sum += r * r
                     count += 1
-                    frame += step
                 }
+                vocalSum += vocalPower((l + r) * 0.5)
             }
         }
-        guard count > 0 else { return }
+        guard count > 0, frames > 0 else { return }
+        // 只有当前歌的 tap 报电平/写包络：Crossfade 淡出层不许污染新歌
+        guard calibGen != 0, calibGen == EQShared.activeGen else { return }
         EQShared.publishLevel(rms: sqrt(sum / Float(count)))
+        if startTime >= 0 {
+            EQShared.writeEnv(gen: calibGen,
+                              time: startTime + Double(frames) / sampleRate / 2,
+                              power: vocalSum / Float(frames))
+        }
     }
-    func process(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
+    func process(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>, startTime: Double) {
         guard frames > 0 else { return }
-        meter(frames: frames, bufferList: bufferList)
+        meter(frames: frames, bufferList: bufferList, startTime: startTime)
         guard EQShared.isEnabled else { return }
         refreshIfNeeded()
         guard !flat, state.count >= channels * EQShared.bandCount * 4 else { return }
@@ -593,8 +688,9 @@ final class EQTapContext {
             }
         }
     }
-    static func makeTap() -> MTAudioProcessingTap? {
+    static func makeTap(gen: Int32) -> MTAudioProcessingTap? {
         let ctx = EQTapContext()
+        ctx.calibGen = gen
         let opaque = Unmanaged.passRetained(ctx).toOpaque()
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -611,10 +707,15 @@ final class EQTapContext {
             },
             unprepare: { _ in },
             process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
-                let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
+                // timeRange 是这块音频在媒体时间轴上的位置，自动校准包络靠它
+                // 对齐播放位置（seek/缓冲后仍准，不用墙钟推）
+                var timeRange = CMTimeRange(start: .invalid, duration: .invalid)
+                let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, &timeRange, numberFramesOut)
                 guard status == noErr else { return }
                 let c = Unmanaged<EQTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                c.process(frames: Int(numberFramesOut.pointee), bufferList: bufferListInOut)
+                let start = timeRange.start.seconds
+                c.process(frames: Int(numberFramesOut.pointee), bufferList: bufferListInOut,
+                          startTime: start.isFinite ? start : -1)
             }
         )
         var tap: MTAudioProcessingTap?
@@ -676,10 +777,23 @@ final class EQTapContext {
     @Published var floatingLyrics: Bool = UserDefaults.standard.object(forKey: "floatingLyrics") as? Bool ?? true
     // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
-    // 歌词提前/延迟校准（秒）：正 = 歌词提前显示（治歌词慢半拍），负 = 延后显示。
-    // 全局默认 + 每首歌单独记一份：版本对不上的歌调一次就记住，不连累别的歌
-    @Published var lyricAdvanceGlobal: Double = UserDefaults.standard.double(forKey: "lyricAdvanceGlobal")
+    // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
+    // 偏移（正 = 歌词提前显示，负 = 延后），按歌曲 id 持久化，下次直接用。
+    // 不再有手动滑杆，也不再有全局校准（旧全局值会让每首歌一起错位，已弃用）；
+    // lyricAdvanceOverrides 现在只由自动校准写入（0.3.3 手动调过的单曲值保留，
+    // 视为已校准，不再自动覆盖，点「重新校准」可清掉重算）。
+    @Published var autoCalibEnabled: Bool = UserDefaults.standard.object(forKey: "lyricAutoCalib") as? Bool ?? true
     @Published var lyricAdvanceOverrides: [String: Double] = Player.loadLyricAdvanceOverrides()
+    // 当前生效的校准提前量（App 内歌词/灵动岛/小组件/点歌词同一口径，只此一处）。
+    // 播放中测出新值时它以 0.5 秒/秒平滑逼近目标，不跳行闪烁；切歌直接到位。
+    @Published var lyricAdvance: Double = 0
+    private var lyricAdvanceTarget: Double = 0
+    // 已认真听过但测不出可信偏移的歌（歌曲 id -> 时间戳）：不再反复试，
+    // 避免每首歌每播一次都白算；重新校准按钮可清掉
+    private var lyricCalibTried: [String: Double] = Player.loadLyricCalibTried()
+    // 当前播放项代次：tap 包络归属靠它区分新旧歌（Crossfade 淡出层不记账）
+    private var calibGen: Int32 = 0
+    private var lastCalibCheckAt = Date.distantPast
     // 歌词原始时间轴（未缩放）与对齐缩放：实际音频时长和平台标注时长差很多
     // （不同版本/剪辑）时按时长比整体缩放，原始轴留着避免反复缩放叠加漂移
     private var lyricBaseLines: [LyricLine] = []
@@ -787,6 +901,8 @@ final class EQTapContext {
             repeatMode = 0
             UserDefaults.standard.set(repeatMode, forKey: "repeatMode")
         }
+        // 旧版全局手动校准弃用：它会给每首歌叠加同一个偏移，是系统性错位来源之一
+        UserDefaults.standard.removeObject(forKey: "lyricAdvanceGlobal")
         registerAudioObservers()
         applyEQ()
         // 自定义背景文件丢了（被系统清理等）就回默认，不留坏状态
@@ -859,11 +975,11 @@ final class EQTapContext {
                         width: preset.width, reverb: preset.reverb, decay: preset.decay)
     }
     // 给播放项挂均衡器 tap（音轨加载完再挂；挂不上就原样播，不影响播放）
-    private func attachEQ(to item: AVPlayerItem) {
+    private func attachEQ(to item: AVPlayerItem, generation: Int32) {
         Task {
             guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
                   let track = tracks.first,
-                  let tap = EQTapContext.makeTap() else { return }
+                  let tap = EQTapContext.makeTap(gen: generation) else { return }
             let params = AVMutableAudioMixInputParameters(track: track)
             params.audioTapProcessor = tap
             let mix = AVMutableAudioMix()
@@ -890,11 +1006,6 @@ final class EQTapContext {
         if !floatingLyrics { lyricTask?.cancel(); lyricTask = nil }
         syncLiveActivity()
     }
-    // 当前生效的校准提前量：这首歌调过就用这首的，没调过用全局默认
-    var lyricAdvance: Double {
-        if let id = song?.id, let v = lyricAdvanceOverrides[id] { return v }
-        return lyricAdvanceGlobal
-    }
     var lyricAdvanceIsPerSong: Bool {
         guard let id = song?.id else { return false }
         return lyricAdvanceOverrides[id] != nil
@@ -907,32 +1018,159 @@ final class EQTapContext {
         }
         return out
     }
-    // 有歌时改的是这首歌的校准（单独保存），没歌时改全局默认。
-    // 拖滑杆时 commit = false 只存值让 App 内歌词立即跟随，松手再同步岛/小组件
-    func setLyricAdvance(_ v: Double, commit: Bool = false) {
-        let clamped = min(2, max(-2, (v * 10).rounded() / 10))
-        if let id = song?.id {
-            lyricAdvanceOverrides[id] = clamped
-            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
-        } else {
-            lyricAdvanceGlobal = clamped
-            UserDefaults.standard.set(lyricAdvanceGlobal, forKey: "lyricAdvanceGlobal")
+    static func loadLyricCalibTried() -> [String: Double] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: "lyricAutoCalibTried") else { return [:] }
+        var out: [String: Double] = [:]
+        for (k, v) in raw {
+            if let n = v as? NSNumber { out[k] = n.doubleValue }
         }
-        if commit { applyLyricCalibration() }
+        return out
     }
-    func resetLyricAdvance() {
-        if let id = song?.id, lyricAdvanceOverrides[id] != nil {
-            lyricAdvanceOverrides.removeValue(forKey: id)
-            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
-        } else if song == nil {
-            lyricAdvanceGlobal = 0
-            UserDefaults.standard.set(lyricAdvanceGlobal, forKey: "lyricAdvanceGlobal")
+    // 设置页只读状态：已校准显示偏移值，没测出来显示校准中/未校准，不给手动调
+    var lyricCalibStatusText: String {
+        if !autoCalibEnabled { return "已关闭" }
+        guard let id = song?.id else { return "未校准" }
+        if let v = lyricAdvanceOverrides[id] {
+            return v == 0 ? "自动校准：0 秒（已对齐）" : String(format: "自动校准：%+.1f 秒", v)
         }
+        if lyricCalibTried[id] != nil { return "未校准" }
+        return "校准中…"
+    }
+    func applyAutoCalib() {
+        UserDefaults.standard.set(autoCalibEnabled, forKey: "lyricAutoCalib")
+        lastCalibCheckAt = .distantPast
+        updateCalibTarget(snap: false)
         applyLyricCalibration()
+    }
+    // 重新校准当前歌曲：清掉这首已存偏移和「测不出」记录，并清掉已听包络，
+    // 接下来听到的音频重新测（不是手动调偏移）。偏移先平滑回 0。
+    func recalibrateCurrentLyric() {
+        guard let id = song?.id else { return }
+        lyricAdvanceOverrides.removeValue(forKey: id)
+        UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+        lyricCalibTried.removeValue(forKey: id)
+        UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
+        EQShared.clearEnv(gen: calibGen)
+        lastCalibCheckAt = .distantPast
+        updateCalibTarget(snap: false)
+        applyLyricCalibration()
+    }
+    // 目标偏移 = 开关开时这首歌已存的校准值，否则 0。snap = 切歌直接到位；
+    // 不 snap 时由定时器平滑逼近（播放中应用不跳行）
+    private func updateCalibTarget(snap: Bool) {
+        var v: Double = 0
+        if autoCalibEnabled, let id = song?.id, let stored = lyricAdvanceOverrides[id] { v = stored }
+        lyricAdvanceTarget = v
+        if snap || !playing { lyricAdvance = v }
     }
     func applyLyricCalibration() {
         lastWidgetKey = ""
         syncLiveActivity()
+    }
+    // 自动校准主循环（播放定时器里节流调用）：这首还没校准、歌词够多时，
+    // 用已听包络测偏移。测出可信值就存下并平滑应用；认真听满 2 分钟仍
+    // 测不出就记「测不出」停试（宁可不校准，不可校错）。
+    private func maybeAutoCalibrate() {
+        guard autoCalibEnabled, playing, let cur = song, loadedSongId == cur.id,
+              lyricAdvanceOverrides[cur.id] == nil, lyricCalibTried[cur.id] == nil,
+              lyricLines.count >= 8 else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastCalibCheckAt) >= 2 else { return }
+        lastCalibCheckAt = now
+        if let advance = measureAutoAdvance() {
+            lyricAdvanceOverrides[cur.id] = advance
+            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+            updateCalibTarget(snap: false)
+            return
+        }
+        if playhead >= 120, EQShared.envCoveredBins(gen: calibGen) >= 1200 {
+            lyricCalibTried[cur.id] = now.timeIntervalSince1970
+            UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
+        }
+    }
+    // 锚点句：句首前有停顿的句子（首句/间奏后/上一句唱完隔了 0.8 秒以上），
+    // 这类句子的人声进入在能量包络上最可测；制作信息行不算锚点。
+    // 句首太靠前（<3.5 秒，候选偏移范围覆盖不到句前窗口）不用。
+    private func lyricAnchorTimes() -> [Double] {
+        var out: [Double] = []
+        var prev: LyricLine? = nil
+        for line in lyricLines {
+            if LyricsAPI.isCreditLine(line.text) { continue }
+            let t = line.time
+            if t >= 3.5 {
+                if prev == nil {
+                    out.append(t)
+                } else if let p = prev {
+                    let wordEnd = p.words.last?.end ?? 0
+                    var knownEnd: Double = 0
+                    if wordEnd > p.time { knownEnd = wordEnd }
+                    else if p.end > p.time, p.end < t { knownEnd = p.end }
+                    if knownEnd > 0, t - knownEnd >= 0.8 { out.append(t) }
+                    else if t - p.time >= 6 { out.append(t) }
+                }
+            }
+            prev = line
+        }
+        return out
+    }
+    // 能量对齐打分：候选偏移 d = 人声实际进入时刻 - 歌词句首时刻，范围
+    // -3...+3 秒步长 0.1。对每个锚点算句首后 0.4 秒与句首前 0.5 秒的
+    // 人声带能量差（dB，单锚点夹幅防一声巨响主导），加权平均并对 |d|
+    // 小惩罚（同分偏向 0）。置信度门槛全过才返回提前量 advance = -d：
+    // 锚点 >= 4、最佳平均上升 >= 2.2dB、比次峰（0.4 秒外）高 >= 0.9dB、
+    // 偏移明显时比 d = 0 高 >= 0.9dB、>= 60% 锚点在最佳偏移处确有上升。
+    // 锚点要求候选范围全程包络覆盖（听过且没被 seek 跳过），保证各候选公平。
+    private func measureAutoAdvance() -> Double? {
+        let gen = calibGen
+        guard gen != 0 else { return nil }
+        let anchors = lyricAnchorTimes().filter { t in
+            let lo = Int(((t - 3.45) * 10).rounded())
+            let hi = Int(((t + 3.35) * 10).rounded())
+            for bin in lo...hi where EQShared.envDB(bin: bin, gen: gen) == nil { return false }
+            return true
+        }
+        guard anchors.count >= 4 else { return nil }
+        var scores: [Double] = []
+        var fracs: [Double] = []
+        for i in 0...60 {
+            let d = -3 + Double(i) * 0.1
+            var total: Double = 0
+            var risen = 0
+            for t in anchors {
+                let center = Int(((t + d) * 10).rounded())
+                var post: Double = 0
+                var pre: Double = 0
+                for bin in center...(center + 3) { post += EQShared.envDB(bin: bin, gen: gen) ?? -70 }
+                for bin in (center - 5)...(center - 1) { pre += EQShared.envDB(bin: bin, gen: gen) ?? -70 }
+                let rise = min(14, max(-8, post / 4 - pre / 5))
+                total += rise
+                if rise > 1 { risen += 1 }
+            }
+            scores.append(total / Double(anchors.count) - 0.25 * abs(d))
+            fracs.append(Double(risen) / Double(anchors.count))
+        }
+        var best = 0
+        for i in scores.indices where scores[i] > scores[best] { best = i }
+        let bestD = -3 + Double(best) * 0.1
+        let bestScore = scores[best]
+        var second = -Double.infinity
+        for i in scores.indices where abs(Double(i - best)) >= 4 {
+            if scores[i] > second { second = scores[i] }
+        }
+        guard bestScore >= 2.2, bestScore - second >= 0.9, fracs[best] >= 0.6 else { return nil }
+        if abs(bestD) > 0.2, bestScore - scores[30] < 0.9 { return nil }
+        // 峰顶抛物线插值细化到 0.05 秒粒度
+        var refined = bestD
+        if best > 0, best < 60 {
+            let denom = scores[best - 1] - 2 * scores[best] + scores[best + 1]
+            if denom < 0 {
+                let delta = 0.5 * (scores[best - 1] - scores[best + 1]) / denom * 0.1
+                refined = bestD + min(0.1, max(-0.1, delta))
+            }
+        }
+        var advance = (-refined * 20).rounded() / 20
+        if abs(advance) < 0.1 { advance = 0 }
+        return min(3, max(-3, advance))
     }
     static let lyricColorPresets: [LyricColorPreset] = [
         LyricColorPreset(name: "翠绿", hex: "34D399"),
@@ -1632,7 +1870,12 @@ final class EQTapContext {
             if av !== outgoing { av?.pause() }
             let item = AVPlayerItem(url: u)
             av = AVPlayer(playerItem: item)
-            attachEQ(to: item)
+            // 新播放项换一代次：包络/电平从此只记这首，旧歌淡出层不记账。
+            // 缓存文件与流式走同一条 start 路径，校准同口径
+            calibGen &+= 1
+            if calibGen == 0 { calibGen = 1 }
+            EQShared.setActiveGen(calibGen)
+            attachEQ(to: item, generation: calibGen)
             loadedURL = url; loadedSongId = song?.id ?? ""; playerDidPlay = false
             if let player = av { observePlayer(player) }
         }
@@ -1886,6 +2129,17 @@ final class EQTapContext {
                     s.clock.seconds = t
                     if s.duration > 0 { s.progress = min(1, t / s.duration) }
                 }
+                // 校准偏移平滑逼近目标（0.5 秒/秒）：播放中测出/清掉偏移时
+                // 歌词判定渐进移动，不跳行闪烁；到位后同步岛/小组件同口径
+                if abs(s.lyricAdvance - s.lyricAdvanceTarget) > 0.001 {
+                    let diff = s.lyricAdvanceTarget - s.lyricAdvance
+                    s.lyricAdvance += min(0.025, max(-0.025, diff))
+                    if abs(s.lyricAdvanceTarget - s.lyricAdvance) <= 0.001 {
+                        s.lyricAdvance = s.lyricAdvanceTarget
+                        s.applyLyricCalibration()
+                    }
+                }
+                s.maybeAutoCalibrate()
                 s.maybeAlignLyrics()
                 // 精确 seek 没落稳：过 2 秒、期限内、且位置证明还没跳过去才补跳。
                 // 向前跳没到 = 还在目标之前；向后跳没到 = 还在出发位置之后。
@@ -1912,6 +2166,9 @@ final class EQTapContext {
         }
     }
     func refreshLyrics() {
+        // 切歌：校准偏移直接切到这首已存的值（没存过为 0，播放中自动测）
+        updateCalibTarget(snap: true)
+        lastCalibCheckAt = .distantPast
         guard let cur = song else { setLyricBase([]); lyricMsg = ""; return }
         if let cached = lyricCache[cur.id] {
             setLyricBase(cached)
@@ -1922,7 +2179,7 @@ final class EQTapContext {
         setLyricBase([]); lyricMsg = "歌词加载中…"
         let targetId = cur.id
         Task {
-            let lines = await LyricsAPI.fetch(cur)
+            let lines = await LyricsAPI.fetch(cur, sources: sources)
             self.lyricCache[targetId] = lines
             guard self.song?.id == targetId else { return }
             self.setLyricBase(lines)
@@ -1938,10 +2195,11 @@ final class EQTapContext {
         lyricLines = lines
         maybeAlignLyrics()
     }
-    // 歌词源和实际音频版本不一致时的自动对齐：平台标注时长 vs 实际音频时长
-    // 差 >= 4 秒且比例在 0.85-1.18（不同剪辑/速度版本），整轴（含逐字）按时长比
-    // 缩放；差得小不动（多半是片尾淡出/取整，缩放反而把本来对的歌词弄漂）。
-    // 只有前奏差、总时长接近的版本自动测不出，靠设置里每首歌校准手动对齐
+    // 歌词源和实际音频版本不一致时的时长缩放：只认真速度差版本（加速/慢放，
+    // 时长差 >= 10 秒且比例偏离 >= 3.5%）才整轴按时长比缩放。以前差 >= 4 秒
+    // 就缩放是系统性错位源：音源音频常比平台标注多几秒前奏/尾奏静音或淡出，
+    // 那是恒定偏移不是速度差，缩放会让误差随播放进度成比例放大（越唱越偏）。
+    // 恒定偏移交给人声能量自动校准测，不在这里猜。
     func maybeAlignLyrics() {
         guard let cur = song, !lyricBaseLines.isEmpty, loadedSongId == cur.id else { return }
         guard let actual = av?.currentItem?.duration.seconds, actual.isFinite, actual > 30 else { return }
@@ -1950,10 +2208,11 @@ final class EQTapContext {
         lyricAlignCheckedDuration = actual
         let meta = cur.durationSec
         var scale = 1.0
-        if meta > 30, abs(actual - meta) >= 4 {
+        if meta > 30, abs(actual - meta) >= 10 {
             let ratio = actual / meta
             let lastTime = lyricBaseLines.last?.time ?? 0
-            if ratio >= 0.85, ratio <= 1.18, lastTime > meta * 0.6, lastTime <= meta + 15 {
+            if ratio >= 0.85, ratio <= 1.18, abs(ratio - 1) >= 0.035,
+               lastTime > meta * 0.6, lastTime <= meta + 15 {
                 scale = ratio
             }
         }
@@ -3046,7 +3305,204 @@ enum LyricsAPI {
         return finalize(lines)
     }
 
-    static func fetch(_ song: Song) async -> [LyricLine] {
+    // 制作信息行判定：作词/作曲/编曲/制作人/混音等署名行不是歌词正文。
+    // 规则：行首是署名关键词且紧跟冒号（中英文），或英文 "Lyrics by" 类。
+    // 正文里偶尔出现的冒号不误判（关键词必须在行首）。
+    static func isCreditLine(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { return true }
+        let keys = ["作词", "作曲", "编曲", "制作人", "制作", "监制", "混音", "母带",
+                    "录音", "和声", "吉他", "贝斯", "鼓手", "键盘", "弦乐", "管弦",
+                    "出品", "发行", "版权", "词曲", "填词", "谱曲", "原唱", "翻唱",
+                    "词", "曲", "OP", "SP"]
+        for k in keys where t.hasPrefix(k) {
+            let rest = t.dropFirst(k.count).trimmingCharacters(in: .whitespaces)
+            if rest.hasPrefix(":") || rest.hasPrefix("：") { return true }
+        }
+        let lower = t.lowercased()
+        for k in ["lyrics by", "composed by", "arranged by", "produced by",
+                  "written by", "music by", "words by"] where lower.hasPrefix(k) {
+            return true
+        }
+        return false
+    }
+    static func bodyLineCount(_ lines: [LyricLine]) -> Int {
+        lines.filter { !isCreditLine($0.text) }.count
+    }
+    // 有正文才算有歌词：空、或只有制作信息（credits-only）都不算，要换源补抓
+    static func usable(_ lines: [LyricLine]) -> Bool { bodyLineCount(lines) >= 2 }
+
+    // 歌词获取总入口：先本平台；为空或只有制作信息时按网易云/QQ/酷狗/汽水
+    // 顺序用歌名+歌手搜索其他平台（时长接近优先，三重校验防串歌），再试
+    // 音源脚本的 lyric 能力；都拿不到返回空（界面显示「暂无歌词」，
+    // 不把制作信息当歌词滚动）。补抓到的正文若没署名行，把本平台的制作
+    // 信息保留在开头。
+    static func fetch(_ song: Song, sources: [String] = []) async -> [LyricLine] {
+        let own = await fetchOwn(song)
+        if usable(own) { return own }
+        let ownCredits = own.filter { isCreditLine($0.text) }
+        func merged(_ lines: [LyricLine]) -> [LyricLine] {
+            if ownCredits.isEmpty || bodyLineCount(lines) != lines.count { return lines }
+            return finalize(ownCredits + lines)
+        }
+        for plat in ["wy", "tx", "kg", "qs"] {
+            for cand in await searchMatches(plat, song).prefix(2) {
+                if cand.source == song.source, cand.rawId == song.rawId, !song.rawId.isEmpty { continue }
+                let lines = await fetchOwn(cand)
+                if usable(lines) { return merged(lines) }
+            }
+        }
+        if !sources.isEmpty,
+           let text = await SourceEngine.shared.fetchLyric(song: song, sources: sources) {
+            let lines = parseAny(text)
+            if usable(lines) { return merged(lines) }
+        }
+        // 都补不到：本平台至少有一句正文就显示它，只有制作信息就显示暂无歌词
+        return bodyLineCount(own) >= 1 ? own : []
+    }
+
+    // 标题/歌手归一化：小写、截掉括号版本后缀（Live/伴奏/feat 等标注都在
+    // 标题尾部）、去空白标点。防版本后缀误杀，也防同名不同歌串进来
+    static func normName(_ s: String) -> String {
+        var t = s.lowercased()
+        if let cut = t.firstIndex(where: { "（([【".contains($0) }) {
+            t = String(t[..<cut])
+        }
+        let drop = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters).union(.symbols)
+        return String(t.unicodeScalars.filter { !drop.contains($0) })
+    }
+    static func artistTokens(_ s: String) -> [String] {
+        s.components(separatedBy: CharacterSet(charactersIn: "/、,&，"))
+            .map { normName($0) }.filter { !$0.isEmpty }
+    }
+    // 三重校验打分：歌名（归一化相等/包含）+ 歌手（任一艺人 token 对上）
+    // + 时长（差 6 秒内，越接近分越高）；任一硬条件不过直接淘汰。
+    // 时长未知时要求歌名歌手都精确对上。
+    static func matchScore(_ cand: Song, _ target: Song) -> Double? {
+        let ct = normName(cand.title)
+        let tt = normName(target.title)
+        if ct.isEmpty || tt.isEmpty { return nil }
+        var score: Double = 0
+        if ct == tt { score += 3 }
+        else if min(ct.count, tt.count) >= 2, ct.contains(tt) || tt.contains(ct) { score += 2 }
+        else { return nil }
+        let candArtists = artistTokens(cand.artist)
+        let targetArtists = artistTokens(target.artist)
+        var artistExact = false
+        if !candArtists.isEmpty, !targetArtists.isEmpty {
+            var matched = false
+            for a in candArtists {
+                for b in targetArtists where a == b || a.contains(b) || b.contains(a) {
+                    matched = true
+                    if a == b { artistExact = true }
+                }
+            }
+            if !matched { return nil }
+            score += artistExact ? 2 : 1
+        }
+        if cand.durationSec > 0, target.durationSec > 0 {
+            let diff = abs(cand.durationSec - target.durationSec)
+            if diff > 6 { return nil }
+            score += diff <= 3 ? 2 : 1
+            score -= diff * 0.01
+        } else if !(ct == tt && artistExact) {
+            return nil
+        }
+        return score
+    }
+
+    // 按歌名+歌手在指定平台搜索，返回通过三重校验的候选（分高在前）。
+    // 搜索走公开接口（有登录 cookie 就带上），单平台 8 秒超时，
+    // 失败静默换下一家，不拖住歌词加载。
+    static func searchMatches(_ plat: String, _ song: Song) async -> [Song] {
+        let firstArtist = song.artist.components(separatedBy: CharacterSet(charactersIn: "/、,&，"))
+            .first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let kw = PlatformAPI.q("\(song.title) \(firstArtist)")
+        var candidates: [Song] = []
+        do {
+            switch plat {
+            case "wy":
+                let obj = try await PlatformAPI.http(
+                    "https://music.163.com/api/cloudsearch/pc?s=\(kw)&type=1&offset=0&limit=10",
+                    cookie: PlatformAPI.cookie("网易云"), referer: "https://music.163.com/", timeout: 8)
+                let songs = PlatformAPI.dicts((obj["result"] as? [String: Any])?["songs"])
+                candidates = songs.map { d in
+                    Song(id: "wy\(PlatformAPI.str(d["id"]))", title: PlatformAPI.str(d["name"]),
+                         artist: PlatformAPI.dicts(d["ar"] ?? d["artists"])
+                             .map { PlatformAPI.str($0["name"]) }.joined(separator: "/"),
+                         album: "", colors: [], lyrics: [], platform: "网易云",
+                         source: "wy", rawId: PlatformAPI.str(d["id"]),
+                         durationSec: Double(PlatformAPI.int(d["dt"] ?? d["duration"])) / 1000)
+                }
+            case "tx":
+                let obj = try await PlatformAPI.http(
+                    "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=10&w=\(kw)&format=json&inCharset=utf8&outCharset=utf-8",
+                    cookie: PlatformAPI.cookie("QQ音乐"), referer: "https://y.qq.com/", timeout: 8)
+                let list = PlatformAPI.dicts(((obj["data"] as? [String: Any])?["song"] as? [String: Any])?["list"])
+                candidates = list.map { d in
+                    let file = d["file"] as? [String: Any] ?? [:]
+                    return Song(id: "tx\(PlatformAPI.str(d["songmid"]))",
+                                title: PlatformAPI.str(d["songname"] ?? d["name"]),
+                                artist: PlatformAPI.dicts(d["singer"])
+                                    .map { PlatformAPI.str($0["name"]) }.joined(separator: "/"),
+                                album: "", colors: [], lyrics: [], platform: "QQ音乐",
+                                source: "tx", rawId: PlatformAPI.str(d["songmid"]),
+                                hash: PlatformAPI.str(file["media_mid"] ?? d["media_mid"]),
+                                durationSec: Double(PlatformAPI.int(d["interval"])))
+                }
+            case "kg":
+                let obj = try await PlatformAPI.http(
+                    "https://songsearch.kugou.com/song_search_v2?keyword=\(kw)&page=1&pagesize=10&userid=-1&clientver=&platform=WebFilter&tag=em&filter=2&iscorrection=1&privilege_filter=0",
+                    cookie: PlatformAPI.cookie("酷狗"), referer: "https://www.kugou.com/", timeout: 8)
+                let lists = PlatformAPI.dicts((obj["data"] as? [String: Any])?["lists"])
+                candidates = lists.map { d in
+                    Song(id: "kg\(PlatformAPI.str(d["FileHash"]))",
+                         title: PlatformAPI.str(d["SongName"] ?? d["songname"]),
+                         artist: PlatformAPI.str(d["SingerName"] ?? d["singername"]),
+                         album: "", colors: [], lyrics: [], platform: "酷狗",
+                         source: "kg", rawId: PlatformAPI.str(d["AlbumAudioID"] ?? d["AudioID"]),
+                         hash: PlatformAPI.str(d["FileHash"] ?? d["hash"]),
+                         durationSec: Double(PlatformAPI.int(d["Duration"] ?? d["duration"])))
+                }
+            default:
+                // 汽水搜索需要登录 cookie；没登录直接跳过。返回结构多形态兼容
+                // 解析，解析不出候选就当这家没有，不猜
+                let c = PlatformAPI.cookie("汽水")
+                if c.isEmpty { return [] }
+                let obj = try await PlatformAPI.sodaHTTP(
+                    "/luna/pc/search/track", [("q", "\(song.title) \(firstArtist)"),
+                                              ("cursor", ""), ("count", "10")], c)
+                var items = PlatformAPI.dicts(obj["tracks"])
+                if items.isEmpty { items = PlatformAPI.dicts((obj["data"] as? [String: Any])?["tracks"]) }
+                if items.isEmpty { items = PlatformAPI.dicts(obj["list"]) }
+                candidates = items.compactMap { item in
+                    let wrapper = ((item["entity"] as? [String: Any])?["track_wrapper"] as? [String: Any]) ?? [:]
+                    let t = (item["track"] as? [String: Any]) ?? (wrapper["track"] as? [String: Any]) ?? item
+                    let id = PlatformAPI.str(t["id"])
+                    if id.isEmpty { return nil }
+                    let dur = PlatformAPI.int(t["duration"])
+                    return Song(id: "qs\(id)", title: PlatformAPI.str(t["name"]),
+                                artist: PlatformAPI.dicts(t["artists"])
+                                    .map { PlatformAPI.str($0["name"]) }.joined(separator: "/"),
+                                album: "", colors: [], lyrics: [], platform: "汽水",
+                                source: "qs", rawId: id,
+                                durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur))
+                }
+            }
+        } catch {
+            return []
+        }
+        return candidates
+            .compactMap { cand -> (Song, Double)? in
+                guard let score = matchScore(cand, song) else { return nil }
+                return (cand, score)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map { $0.0 }
+    }
+
+    static func fetchOwn(_ song: Song) async -> [LyricLine] {
         let cookie = PlatformAPI.cookie(song.platform)
         do {
             switch song.source {
@@ -4520,31 +4976,21 @@ struct SettingsView: View {
                         .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
                     Text("播放页当前句按唱到的进度染色：唱过的字变色，没唱到的保持白色。有逐字歌词的歌按字走，没有的按句内时间走。颜色选择会保存。")
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle("歌词自动校准", isOn: $p.autoCalibEnabled)
+                        .onChange(of: p.autoCalibEnabled) { _, _ in p.applyAutoCalib() }
                     HStack {
-                        Text("歌词校准")
+                        Text("当前歌曲")
                         Spacer()
-                        Text(p.lyricAdvance == 0 ? "0 秒" : String(format: "%+.1f 秒", p.lyricAdvance))
+                        Text(p.lyricCalibStatusText)
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: Binding(get: { p.lyricAdvance },
-                                          set: { p.setLyricAdvance($0) }),
-                           in: -2...2, step: 0.1) { editing in
-                        if !editing { p.applyLyricCalibration() }
-                    }
-                    HStack {
-                        Text("延后").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("提前").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if p.lyricAdvanceIsPerSong {
-                        Button("这首歌恢复默认校准") {
+                    if p.song != nil {
+                        Button("重新校准当前歌曲") {
                             Haptics.tap()
-                            p.resetLyricAdvance()
+                            p.recalibrateCurrentLyric()
                         }
                     }
-                    Text(p.song == nil
-                         ? "歌词慢半拍就往「提前」调，快了往「延后」调。现在没在播歌，调的是默认校准；播歌时调只记当前这首（版本对不上的歌调一次就记住），不影响别的歌。点歌词跳转也按校准后的时刻落点。"
-                         : "歌词慢半拍就往「提前」调，快了往「延后」调。现在调的是当前这首歌的校准，会单独保存记住，不影响别的歌。点歌词跳转也按校准后的时刻落点。")
+                    Text("播放时自动听人声进入的时机，和歌词句首对齐测出偏移，每首歌单独记住，下次播放直接用；测不出可信偏移就不校准，不会乱调。觉得不准就点「重新校准当前歌曲」，清掉记录后听到的部分重新测。关掉后不校准、也不应用已存的校准。点歌词跳转、灵动岛和小组件都按校准后的时刻走。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("自定义背景"){
@@ -5141,10 +5587,11 @@ enum PlatformAPI {
         return nil
     }
     static func http(_ urlStr: String, cookie: String, referer: String = "", ua: String = "",
-                     method: String = "GET", body: Data? = nil, headers: [String: String] = [:]) async throws -> [String: Any] {
+                     method: String = "GET", body: Data? = nil, headers: [String: String] = [:],
+                     timeout: Double = 20) async throws -> [String: Any] {
         guard let url = URL(string: urlStr) else { throw APIError(msg: "接口地址不对") }
         var req = URLRequest(url: url)
-        req.httpMethod = method; req.timeoutInterval = 20; req.httpBody = body
+        req.httpMethod = method; req.timeoutInterval = timeout; req.httpBody = body
         req.setValue(ua.isEmpty ? desktopUA : ua, forHTTPHeaderField: "User-Agent")
         if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
         if !referer.isEmpty { req.setValue(referer, forHTTPHeaderField: "Referer") }
@@ -5648,6 +6095,33 @@ struct PlaylistDetailView: View {
 
 // MARK: - 音源解析播放链接（lx on request 处理器，action musicUrl）
 extension SourceEngine {
+    // 音源脚本歌词能力（lx source 的 lyric action）：平台歌词为空或只有
+    // 制作信息、跨平台也没补到时最后试。脚本不支持 lyric 会报错/超时，
+    // 静默换下一个音源，都不行返回 nil。
+    func fetchLyric(song: Song, sources: [String]) async -> String? {
+        let enabled = sources.filter { entry in
+            let parts = entry.split(separator: "|").map(String.init)
+            return parts.count < 4 || parts[3] != "0"
+        }
+        guard !enabled.isEmpty, !song.source.isEmpty else { return nil }
+        for entry in enabled {
+            let parts = entry.split(separator: "|").map(String.init)
+            guard parts.count >= 2 else { continue }
+            do {
+                if loadedLink != parts[1] || contexts.isEmpty {
+                    let script = try await SourceDownload.fetch(parts[1])
+                    if case .failure = await load(script: script, name: parts[0]) { continue }
+                    loadedLink = parts[1]
+                }
+                let text = try await callHandler(song: song, quality: "320k",
+                                                 timeoutSec: 10, action: "lyric")
+                if text.contains("[") { return text }
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
     // quality：所选音质（128k/320k/flac）。按所选请求，拿不到自动降级
     // （flac -> 320k -> 128k），降级只在快速失败时下探，超时不叠加等待
     // 返回链接和实际拿到的音质（降级后可能是低一档），缓存按实际音质存
@@ -5695,7 +6169,7 @@ extension SourceEngine {
         }
         throw APIError(msg: lastErr.isEmpty ? "音源没返回链接" : lastErr)
     }
-    func callHandler(song: Song, quality: String, timeoutSec: Double = 18) async throws -> String {
+    func callHandler(song: Song, quality: String, timeoutSec: Double = 18, action: String = "musicUrl") async throws -> String {
         let info: [String: Any] = [
             "id": song.rawId, "songmid": song.rawId, "hash": song.hash, "media_mid": song.hash,
             "rid": song.rawId, "copyrightId": song.rawId,
@@ -5717,7 +6191,7 @@ extension SourceEngine {
                     if !resumed { resumed = true; cont.resume(with: r) }
                 }
                 let doneBlock: @convention(block) (String?, String?) -> Void = { err, url in
-                    if let url = url, url.hasPrefix("http") { finish(.success(url)) }
+                    if let url = url, !url.isEmpty, action != "musicUrl" || url.hasPrefix("http") { finish(.success(url)) }
                     else { finish(.failure(APIError(msg: err ?? "音源没返回链接"))) }
                 }
                 // 每次调用用独立回调名：共用 __nativeDone 时切歌并发解析会互相
@@ -5730,10 +6204,12 @@ extension SourceEngine {
                   try{
                     var h = __lxHandlers['request'];
                     if(!h){ \(cbName)('音源没有 request 处理器', null); return; }
-                    var r = h({source:'\(song.source)', action:'musicUrl', info:{type:'\(quality)', musicInfo:\(infoJson)}});
+                    var r = h({source:'\(song.source)', action:'\(action)', info:{type:'\(quality)', musicInfo:\(infoJson)}});
                     Promise.resolve(r).then(function(u){
                       if(typeof u === 'string'){ \(cbName)(null, u); }
+                      else if(u && (u.lyric || u.lrc)){ \(cbName)(null, u.lyric || u.lrc); }
                       else if(u && u.url){ \(cbName)(null, u.url); }
+                      else if(u && u.data && (u.data.lyric || u.data.lrc)){ \(cbName)(null, u.data.lyric || u.data.lrc); }
                       else if(u && u.data && u.data.url){ \(cbName)(null, u.data.url); }
                       else { \(cbName)('音源返回了非链接：' + JSON.stringify(u).slice(0,120), null); }
                     }).catch(function(e){ \(cbName)(String((e && e.message) || e), null); });
