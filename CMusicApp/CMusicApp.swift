@@ -225,11 +225,22 @@ func hex(_ s:String)->Color{
         }
         return hit
     }
+    // 任一音质的缓存文件（优先当前音质）：解析降级时缓存按实际音质存，
+    // 只查当前音质会漏掉已下好的文件，点歌词就没法切本地精确 seek
+    func localURLAnyQuality(for song: Song, preferred: String) -> URL? {
+        for q in [preferred, "flac", "320k", "128k"] {
+            if let u = localURL(for: song, quality: q) { return u }
+        }
+        return nil
+    }
     // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过，失败静默（下次播再试）
     func cache(song: Song, from urlString: String, quality: String = "320k") {
         guard enabled, !urlString.hasPrefix("file:"), let url = URL(string: urlString) else { return }
         let k = key(song) + "_" + quality
-        guard !k.isEmpty, k != "empty", !downloading.contains(k), localURL(for: song, quality: quality) == nil else { return }
+        let kbase = key(song)
+        guard !k.isEmpty, k != "empty",
+              !downloading.contains(where: { $0 == kbase + "_flac" || $0 == kbase + "_320k" || $0 == kbase + "_128k" }),
+              localURLAnyQuality(for: song, preferred: quality) == nil else { return }
         downloading.insert(k)
         Task {
             defer { downloading.remove(k) }
@@ -819,6 +830,25 @@ final class EQTapContext {
     // （重发会取消在飞的 seek 从头缓冲，零容差 seek 慢时被反复打断
     // 永远落不稳），歌词高亮也冻结在 seek 前位置，不抢跑到目标句
     private var seekInFlight = false
+    // 流式 VBR seek 落点校正：远程 MP3/AAC 没有精确时间索引，AVPlayer 按
+    // 平均码率估算字节位置落点，实际唱到的内容和 currentTime 报的时间
+    // 差一段，且目标越靠后误差越大（点后面的歌词错得越多；顺序播放是
+    // 逐帧解码所以正常）。落点验证也验不出来：currentTime 报的就是
+    // 目标值。修法：点歌词先流式跳过去（不等待），同时确保整首下载到
+    // 缓存，下载好就切本地文件（精确时长/时序资产）按当前应到位置
+    // 重新精确 seek 一次，把内容真正对齐。seekCorrectionSongId 非空
+    // 表示等缓存校正中，期限内每秒查一次缓存。
+    private var seekCorrectionSongId = ""
+    private var seekCorrectionDeadline = Date.distantPast
+    private var lastSeekCorrectionCheckAt = Date.distantPast
+    // 流式估算落点后，包络按报的时间打戳但内容偏了：这首歌本次播放的
+    // 包络不能拿去自动校准并持久化（会把 seek 误差学成歌词偏移，
+    // 下次顺序播也错）。切本地校正/切歌/重播后清除。
+    private var calibSeekContaminatedSongId = ""
+    // 点歌词防重复触发：滚动手势和按钮点击冲突时同一句可能连触发两次，
+    // 0.6 秒内同歌同句的重复点击忽略（真想重听这句隔一下再点）
+    private var lastLyricSeekKey = ""
+    private var lastLyricSeekAt = Date.distantPast
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
@@ -1054,7 +1084,7 @@ final class EQTapContext {
         if let v = lyricAdvanceOverrides[id] {
             return v == 0 ? "自动校准：0 秒（已对齐）" : String(format: "自动校准：%+.1f 秒", v)
         }
-        if lyricCalibTried[id] != nil { return "未校准" }
+        if lyricCalibTried[id] != nil || calibSeekContaminatedSongId == id { return "未校准" }
         return "校准中…"
     }
     func applyAutoCalib() {
@@ -1096,6 +1126,7 @@ final class EQTapContext {
     // 认真听满 2 分钟仍测不出就记「测不出」停试（宁可不校准，不可校错）。
     private func maybeAutoCalibrate() {
         guard autoCalibEnabled, playing, let cur = song, loadedSongId == cur.id,
+              calibSeekContaminatedSongId != cur.id,
               lyricAdvanceOverrides[cur.id] == nil, lyricCalibTried[cur.id] == nil,
               lyricLines.count >= 8 else { return }
         let now = Date()
@@ -1805,7 +1836,7 @@ final class EQTapContext {
             one.queueSeq = Date().timeIntervalSince1970
             queue.append(one); index = queue.count - 1
         }
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
         handoffForCrossfade()
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
@@ -1937,7 +1968,13 @@ final class EQTapContext {
         guard let u = URL(string: url) else { playing = false; msg = "播放链接不对"; return }
         if av == nil || loadedURL != url || av?.currentItem?.status == .failed {
             if av !== outgoing { av?.pause() }
-            let item = AVPlayerItem(url: u)
+            // 本地缓存文件用精确时长/时序资产：系统会扫帧建索引，
+            // duration 和 seek 落点都按真实帧位置，不按平均码率估算
+            // （流式远程文件开这个会等整首下载完才播，不能开）。
+            let asset = u.isFileURL
+                ? AVURLAsset(url: u, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                : AVURLAsset(url: u)
+            let item = AVPlayerItem(asset: asset)
             av = AVPlayer(playerItem: item)
             // 新播放项换一代次：包络/电平从此只记这首，旧歌淡出层不记账。
             // 缓存文件与流式走同一条 start 路径，校准同口径
@@ -2056,19 +2093,47 @@ final class EQTapContext {
         if abs(playhead - target) <= 0.35 { pendingSeek = nil; return }
         preciseSeek(target)
     }
+    // 当前加载的是不是本地缓存文件（本地 seek 精确，流式 VBR seek 是估算）
+    private var loadedIsLocalFile: Bool { loadedURL.hasPrefix("file:") }
+    // 流式格式是否容易估算落点：MP3/AAC/M4A 和未知扩展名算，FLAC/WAV/
+    // OGG 帧头带采样位置、seek 本身精确，不用切本地校正（免得白断一下）
+    private var loadedSeekIsEstimated: Bool {
+        if loadedIsLocalFile { return false }
+        let ext = URL(string: loadedURL)?.pathExtension.lowercased() ?? ""
+        return !["flac", "wav", "ogg", "opus"].contains(ext)
+    }
+    // 缓存下好后切本地文件、按当前应到位置重新精确 seek：流式估算落点
+    // 的内容误差在这一步真正消除。定时器每秒查一次（查缓存要扫目录，
+    // 不能每 tick 查）；换歌/已切本地/过期就放弃，不拽用户位置。
+    private func maybeCorrectSeekWithCache() {
+        guard !seekCorrectionSongId.isEmpty else { return }
+        if song?.id != seekCorrectionSongId || loadedIsLocalFile
+            || Date() > seekCorrectionDeadline {
+            seekCorrectionSongId = ""
+            return
+        }
+        guard playing, hasCurrentPlayer, !seekInFlight,
+              Date().timeIntervalSince(lastSeekCorrectionCheckAt) >= 1 else { return }
+        lastSeekCorrectionCheckAt = Date()
+        guard let cur = song,
+              let local = SongCache.shared.localURLAnyQuality(for: cur, preferred: quality) else { return }
+        // 应到位置 = 现在报的播放位置（从点击目标按真实速度走到的地方）；
+        // 切本地后精确 seek 到这里，唱到的内容和歌词高亮重新一致
+        let desired = playhead
+        seekCorrectionSongId = ""
+        calibSeekContaminatedSongId = ""
+        finishFade()
+        pendingSeekFrom = desired
+        pendingSeekDeadline = Date().addingTimeInterval(10)
+        pendingSeek = desired
+        start(url: local.absoluteString)
+    }
     func seek(_ p: Double) {
         progress = min(1, max(0, p))
-        if duration > 0 {
-            let target = progress * duration
-            if hasCurrentPlayer {
-                // 进度条拖动也精确落点（0.05 秒小容差换取落稳速度），歌词跟着对齐
-                preciseSeek(target, tolerance: 0.05)
-            } else {
-                pendingSeekFrom = playhead
-                pendingSeekDeadline = Date().addingTimeInterval(10)
-                pendingSeek = target
-            }
-        }
+        // 时长口径取实际与标注的较大值：流式 VBR 的 item duration 是
+        // 估算的，可能比真实短，拿它算落点/夹上限会把后面的位置算错
+        let total = max(duration, song?.durationSec ?? 0)
+        if total > 0 { seekToTime(progress * total) }
         syncLiveActivity()
     }
     // 点歌词跳到该句并播放。落点和显示判定同一口径：校准提前量下该句在
@@ -2076,25 +2141,65 @@ final class EQTapContext {
     // 同一句（只减一次，不叠加；高亮判定是 playhead + advance）。
     // 用平滑逼近的终值 lyricAdvanceTarget 而不是途中的 lyricAdvance，
     // 免得落点按旧值算、高亮随后平滑到新值，两边差出一段
-    func seekToLyric(_ line: LyricLine) { seekToTime(line.time - lyricAdvanceTarget) }
+    func seekToLyric(_ line: LyricLine) {
+        let key = (song?.id ?? "") + "|" + String(line.id)
+        if key == lastLyricSeekKey, Date().timeIntervalSince(lastLyricSeekAt) < 0.6 { return }
+        lastLyricSeekKey = key
+        lastLyricSeekAt = Date()
+        seekToTime(line.time - lyricAdvanceTarget)
+    }
     func seekToTime(_ t: Double) {
-        guard song != nil else { return }
+        guard let cur = song else { return }
         var target = max(0, t)
-        // 歌词时间超出实际音频（版本更长）时别跳到结尾触发切歌，夹到结尾前
-        if duration > 0 { target = min(target, max(0, duration - 0.5)) }
-        if duration > 0 { progress = min(1, target / duration) }
-        // 不预先写 pendingSeek/clock：preciseSeek 里按出发位置记
+        // 夹上限用实际与标注时长的较大值：流式 VBR 的 item duration 是
+        // 按平均码率估算的，可能比真实短几秒，拿它夹会把后面歌词的
+        // 落点提前夹掉（越靠后错越多）；歌词真超出音频时 seek 到结尾
+        // 附近由自动切歌兜底，不在这里猜
+        let total = max(duration, cur.durationSec)
+        if total > 0 { target = min(target, max(0, total - 0.5)) }
+        if total > 0 { progress = min(1, target / total) }
+        // 高亮即时跳到点中那句：clock 先到目标，seek 在飞期间定时器
+        // 不拿旧 currentTime 覆盖它（seekInFlight 就是手动跳转标记，
+        // 定时器和点击都在主线程串行，不存在旧 tick 后到覆盖）；
+        // 落稳回调再把 clock 校到真实落点
+        clock.seconds = target
+        // 点歌词/拖进度时旧歌淡出层立刻停：两首叠着唱会听起来像没跳准
+        finishFade()
+        // 不预先写 pendingSeek：preciseSeek 里按出发位置记
         // pendingSeekFrom（预先写了它会以为目标没变、出发位置留旧值，
         // 补跳方向判断就错）；高亮等 seek 落稳再跳，不抢跑
-        if hasCurrentPlayer {
-            preciseSeek(target)
-            lastPlayAt = Date()
-            av?.play(); playing = true; startTimer()
-        } else {
-            // 链接还没解析出来/播放器不是当前歌：记下目标，加载完在 start 里跳
+        if hasCurrentPlayer, loadedSeekIsEstimated,
+           let local = SongCache.shared.localURLAnyQuality(for: cur, preferred: quality) {
+            // 缓存已下好：直接切本地精确资产 seek，不走流式估算落点
+            seekCorrectionSongId = ""
+            calibSeekContaminatedSongId = ""
             pendingSeekFrom = playhead
             pendingSeekDeadline = Date().addingTimeInterval(10)
             pendingSeek = target
+            start(url: local.absoluteString)
+        } else if hasCurrentPlayer {
+            preciseSeek(target)
+            lastPlayAt = Date()
+            av?.play(); playing = true; startTimer()
+            if loadedSeekIsEstimated {
+                // 流式估算落点只是临时位置：登记等缓存下好切本地校正，
+                // 并确保整首在下载（缓存关着时下不了，校正自动过期放弃）
+                seekCorrectionSongId = cur.id
+                seekCorrectionDeadline = Date().addingTimeInterval(600)
+                lastSeekCorrectionCheckAt = Date()
+                calibSeekContaminatedSongId = cur.id
+                EQShared.clearEnv(gen: calibGen)
+                SongCache.shared.cache(song: cur, from: loadedURL, quality: quality)
+            }
+        } else {
+            // 链接还没解析出来/播放器不是当前歌：记下目标，加载完在 start 里跳；
+            // 若最终走流式，同样登记等缓存校正（走本地则校正检查自动放弃）
+            pendingSeekFrom = playhead
+            pendingSeekDeadline = Date().addingTimeInterval(10)
+            pendingSeek = target
+            seekCorrectionSongId = cur.id
+            seekCorrectionDeadline = Date().addingTimeInterval(600)
+            lastSeekCorrectionCheckAt = Date()
             playing = true; play()
         }
         syncLiveActivity()
@@ -2183,7 +2288,7 @@ final class EQTapContext {
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
     private func restart() {
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
         handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
@@ -2238,6 +2343,7 @@ final class EQTapContext {
                 }
                 s.maybeAutoCalibrate()
                 s.maybeAlignLyrics()
+                s.maybeCorrectSeekWithCache()
                 // 精确 seek 没落稳：不在飞、过 2 秒、期限内、位置离目标
                 // 还远才补跳。在飞时补跳会取消在飞的 seek 从头缓冲，
                 // 零容差 seek 本来就慢，旧逻辑每 2 秒重发一次等于永远
@@ -2295,40 +2401,21 @@ final class EQTapContext {
         lyricLines = lines
         maybeAlignLyrics()
     }
-    // 歌词源和实际音频版本不一致时的时长缩放：只认真速度差版本（加速/慢放，
-    // 时长差 >= 12 秒且比例偏离 >= 5%）才整轴按时长比缩放。以前差 >= 4 秒
-    // 就缩放是系统性错位源：音源音频常比平台标注多几秒前奏/尾奏静音或淡出，
-    // 那是恒定偏移不是速度差，缩放会让误差随播放进度成比例放大（越唱越偏）。
-    // 恒定偏移交给人声能量自动校准测，不在这里猜。
+    // 歌词时长缩放已停用（见函数内说明）：估算时长做比例缩放会让误差
+    // 随进度放大。保留入口只为把旧缩放状态复位。
     func maybeAlignLyrics() {
-        guard let cur = song, !lyricBaseLines.isEmpty, loadedSongId == cur.id else { return }
-        guard let actual = av?.currentItem?.duration.seconds, actual.isFinite, actual > 30 else { return }
-        if lyricAlignSongId == cur.id, abs(actual - lyricAlignCheckedDuration) < 2 { return }
-        lyricAlignSongId = cur.id
-        lyricAlignCheckedDuration = actual
-        let meta = cur.durationSec
-        var scale = 1.0
-        if meta > 30, abs(actual - meta) >= 12 {
-            let ratio = actual / meta
-            let lastTime = lyricBaseLines.last?.time ?? 0
-            if ratio >= 0.88, ratio <= 1.15, abs(ratio - 1) >= 0.05,
-               lastTime > meta * 0.75, lastTime <= meta + 10 {
-                scale = ratio
-            }
+        // 0.3.6 起不再做时长比例缩放。缩放的前提是「音频是加速/慢放版」，
+        // 但实际差几秒到十几秒几乎都是前奏/尾奏静音、淡出，或流式 VBR
+        // 的 item duration 本身就是估算误差——拿估算时长去除标注时长，
+        // 等于把估算误差做成整轴速度差，误差随进度成比例放大，正是
+        // 「越到后面越对不上」。恒定偏移交给人声能量自动校准测，
+        // 版本真不一致时宁可恒定差几秒，也不越唱越偏。
+        if lyricScale != 1 {
+            lyricScale = 1
+            lyricLines = lyricBaseLines
+            lastWidgetKey = ""
+            syncLiveActivity()
         }
-        if abs(scale - lyricScale) < 0.0005 { return }
-        lyricScale = scale
-        lyricLines = lyricBaseLines.map { line in
-            var copy = line
-            copy.time = line.time * scale
-            copy.end = line.end > 0 ? line.end * scale : 0
-            copy.words = line.words.map {
-                LyricWord(start: $0.start * scale, end: $0.end > 0 ? $0.end * scale : 0, text: $0.text)
-            }
-            return copy
-        }
-        lastWidgetKey = ""
-        syncLiveActivity()
     }
     func refreshCoverColors() {
         coverThumb = nil
