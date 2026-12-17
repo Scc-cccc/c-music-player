@@ -780,8 +780,10 @@ final class EQTapContext {
     // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
     // 偏移（正 = 歌词提前显示，负 = 延后），按歌曲 id 持久化，下次直接用。
     // 不再有手动滑杆，也不再有全局校准（旧全局值会让每首歌一起错位，已弃用）；
-    // lyricAdvanceOverrides 现在只由自动校准写入（0.3.3 手动调过的单曲值保留，
-    // 视为已校准，不再自动覆盖，点「重新校准」可清掉重算）。
+    // lyricAdvanceOverrides 只由自动校准写入。0.3.4 的门槛太松（4 个锚点、
+    // 一次测量就永久锁定），az 反馈校完更对不上：0.3.5 起旧校准值全部作废
+    // 重测（版本标记 lyricCalibVersion，见 init），新测量要过更严的门槛且
+    // 两次独立测量一致才存，宁可不校准不可校错。
     @Published var autoCalibEnabled: Bool = UserDefaults.standard.object(forKey: "lyricAutoCalib") as? Bool ?? true
     @Published var lyricAdvanceOverrides: [String: Double] = Player.loadLyricAdvanceOverrides()
     // 当前生效的校准提前量（App 内歌词/灵动岛/小组件/点歌词同一口径，只此一处）。
@@ -791,6 +793,12 @@ final class EQTapContext {
     // 已认真听过但测不出可信偏移的歌（歌曲 id -> 时间戳）：不再反复试，
     // 避免每首歌每播一次都白算；重新校准按钮可清掉
     private var lyricCalibTried: [String: Double] = Player.loadLyricCalibTried()
+    // 待确认的校准候选：第一次测出只记候选不应用，隔一段时间锚点变多后
+    // 第二次测出且两者接近才存下应用；不一致就换新候选重新等确认
+    private var calibCandidateSongId = ""
+    private var calibCandidateAdvance: Double? = nil
+    private var calibCandidateAt = Date.distantPast
+    private var calibCandidateAnchors = 0
     // 当前播放项代次：tap 包络归属靠它区分新旧歌（Crossfade 淡出层不记账）
     private var calibGen: Int32 = 0
     private var lastCalibCheckAt = Date.distantPast
@@ -903,6 +911,15 @@ final class EQTapContext {
         }
         // 旧版全局手动校准弃用：它会给每首歌叠加同一个偏移，是系统性错位来源之一
         UserDefaults.standard.removeObject(forKey: "lyricAdvanceGlobal")
+        // 0.3.4 自动校准门槛太松，已存偏移可能校错且永久锁定：版本标记
+        // 不到 2 就把已存校准和「测不出」记录全部清掉，按新门槛重新测
+        if UserDefaults.standard.integer(forKey: "lyricCalibVersion") < 2 {
+            UserDefaults.standard.removeObject(forKey: "lyricAdvanceOverrides")
+            UserDefaults.standard.removeObject(forKey: "lyricAutoCalibTried")
+            UserDefaults.standard.set(2, forKey: "lyricCalibVersion")
+            lyricAdvanceOverrides = [:]
+            lyricCalibTried = [:]
+        }
         registerAudioObservers()
         applyEQ()
         // 自定义背景文件丢了（被系统清理等）就回默认，不留坏状态
@@ -1051,6 +1068,7 @@ final class EQTapContext {
         lyricCalibTried.removeValue(forKey: id)
         UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
         EQShared.clearEnv(gen: calibGen)
+        calibCandidateSongId = ""; calibCandidateAdvance = nil; calibCandidateAnchors = 0
         lastCalibCheckAt = .distantPast
         updateCalibTarget(snap: false)
         applyLyricCalibration()
@@ -1068,8 +1086,10 @@ final class EQTapContext {
         syncLiveActivity()
     }
     // 自动校准主循环（播放定时器里节流调用）：这首还没校准、歌词够多时，
-    // 用已听包络测偏移。测出可信值就存下并平滑应用；认真听满 2 分钟仍
-    // 测不出就记「测不出」停试（宁可不校准，不可校错）。
+    // 用已听包络测偏移。第一次测出只记候选不应用；至少 15 秒后、锚点
+    // 又多了 2 个以上再测，两次结果差 <= 0.15 秒才存下并平滑应用
+    // （0.3.4 一次测量就永久锁定，前奏/伴奏能量一误判整首一直错）。
+    // 认真听满 2 分钟仍测不出就记「测不出」停试（宁可不校准，不可校错）。
     private func maybeAutoCalibrate() {
         guard autoCalibEnabled, playing, let cur = song, loadedSongId == cur.id,
               lyricAdvanceOverrides[cur.id] == nil, lyricCalibTried[cur.id] == nil,
@@ -1077,10 +1097,23 @@ final class EQTapContext {
         let now = Date()
         guard now.timeIntervalSince(lastCalibCheckAt) >= 2 else { return }
         lastCalibCheckAt = now
-        if let advance = measureAutoAdvance() {
-            lyricAdvanceOverrides[cur.id] = advance
-            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
-            updateCalibTarget(snap: false)
+        if let measured = measureAutoAdvance() {
+            if calibCandidateSongId == cur.id, let cand = calibCandidateAdvance,
+               abs(measured.advance - cand) <= 0.15,
+               now.timeIntervalSince(calibCandidateAt) >= 15,
+               measured.anchors >= calibCandidateAnchors + 2 {
+                let advance = ((measured.advance + cand) / 2 * 20).rounded() / 20
+                lyricAdvanceOverrides[cur.id] = abs(advance) < 0.2 ? 0 : advance
+                UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+                calibCandidateSongId = ""; calibCandidateAdvance = nil; calibCandidateAnchors = 0
+                updateCalibTarget(snap: false)
+            } else if calibCandidateSongId != cur.id || calibCandidateAdvance == nil
+                        || abs(measured.advance - (calibCandidateAdvance ?? 0)) > 0.15 {
+                calibCandidateSongId = cur.id
+                calibCandidateAdvance = measured.advance
+                calibCandidateAt = now
+                calibCandidateAnchors = measured.anchors
+            }
             return
         }
         if playhead >= 120, EQShared.envCoveredBins(gen: calibGen) >= 1200 {
@@ -1088,16 +1121,18 @@ final class EQTapContext {
             UserDefaults.standard.set(lyricCalibTried, forKey: "lyricAutoCalibTried")
         }
     }
-    // 锚点句：句首前有停顿的句子（首句/间奏后/上一句唱完隔了 0.8 秒以上），
-    // 这类句子的人声进入在能量包络上最可测；制作信息行不算锚点。
-    // 句首太靠前（<3.5 秒，候选偏移范围覆盖不到句前窗口）不用。
+    // 锚点句：句首前确有停顿的句子（首句，或上一句有已知唱完时刻且
+    // 隔了 1 秒以上），这类句子的人声进入在能量包络上最可测；制作
+    // 信息行不算锚点。上一句唱完时刻未知时不用「句首间隔 >= 6 秒」
+    // 猜停顿：长句可能一直唱到下一句句首，那种锚点测的是句中能量，
+    // 是 0.3.4 校错的来源之一。句首太靠前（<2.5 秒）不用。
     private func lyricAnchorTimes() -> [Double] {
         var out: [Double] = []
         var prev: LyricLine? = nil
         for line in lyricLines {
             if LyricsAPI.isCreditLine(line.text) { continue }
             let t = line.time
-            if t >= 3.5 {
+            if t >= 2.5 {
                 if prev == nil {
                     out.append(t)
                 } else if let p = prev {
@@ -1105,8 +1140,7 @@ final class EQTapContext {
                     var knownEnd: Double = 0
                     if wordEnd > p.time { knownEnd = wordEnd }
                     else if p.end > p.time, p.end < t { knownEnd = p.end }
-                    if knownEnd > 0, t - knownEnd >= 0.8 { out.append(t) }
-                    else if t - p.time >= 6 { out.append(t) }
+                    if knownEnd > 0, t - knownEnd >= 1.0 { out.append(t) }
                 }
             }
             prev = line
@@ -1114,26 +1148,37 @@ final class EQTapContext {
         return out
     }
     // 能量对齐打分：候选偏移 d = 人声实际进入时刻 - 歌词句首时刻，范围
-    // -3...+3 秒步长 0.1。对每个锚点算句首后 0.4 秒与句首前 0.5 秒的
-    // 人声带能量差（dB，单锚点夹幅防一声巨响主导），加权平均并对 |d|
-    // 小惩罚（同分偏向 0）。置信度门槛全过才返回提前量 advance = -d：
-    // 锚点 >= 4、最佳平均上升 >= 2.2dB、比次峰（0.4 秒外）高 >= 0.9dB、
-    // 偏移明显时比 d = 0 高 >= 0.9dB、>= 60% 锚点在最佳偏移处确有上升。
-    // 锚点要求候选范围全程包络覆盖（听过且没被 seek 跳过），保证各候选公平。
-    private func measureAutoAdvance() -> Double? {
+    // -2...+2 秒步长 0.1（超过 2 秒是版本不一致，不是恒定偏移，不在这里
+    // 猜）。对每个锚点算句首后 0.4 秒与句首前 0.5 秒的人声带能量差
+    // （dB，单锚点夹幅防一声巨响主导），加权平均并对 |d| 惩罚（同分
+    // 偏向 0）。置信度门槛全过才返回提前量 advance = -d 和锚点数：
+    // 锚点 >= 8 且时间跨度 >= 45 秒（不许只靠前奏几句定整首）、锚点
+    // 间隔 >= 5 秒（不重复数同一乐句）、最佳平均上升 >= 3.2dB、比
+    // 次峰（0.5 秒外）高 >= 1.4dB、偏移明显时比 d = 0 高 >= 1.4dB、
+    // >= 75% 锚点在最佳偏移处确有上升、前后两半锚点各自的最佳偏移
+    // 都在整体最佳 0.3 秒内且上升够（防前半首对、后半首漂移的版本
+    // 错位被平均成一个假偏移）。锚点要求候选范围全程包络覆盖。
+    private func measureAutoAdvance() -> (advance: Double, anchors: Int)? {
         let gen = calibGen
         guard gen != 0 else { return nil }
-        let anchors = lyricAnchorTimes().filter { t in
-            let lo = Int(((t - 3.45) * 10).rounded())
-            let hi = Int(((t + 3.35) * 10).rounded())
-            for bin in lo...hi where EQShared.envDB(bin: bin, gen: gen) == nil { return false }
-            return true
+        var anchors: [Double] = []
+        for t in lyricAnchorTimes() {
+            if let last = anchors.last, t - last < 5 { continue }
+            let lo = Int(((t - 2.45) * 10).rounded())
+            let hi = Int(((t + 2.35) * 10).rounded())
+            var covered = true
+            for bin in lo...hi where EQShared.envDB(bin: bin, gen: gen) == nil { covered = false; break }
+            if covered { anchors.append(t) }
         }
-        guard anchors.count >= 4 else { return nil }
+        guard anchors.count >= 8, let first = anchors.first, let last = anchors.last,
+              last - first >= 45 else { return nil }
+        // rises[候选][锚点]：前后半一致性检查要按锚点拆分复用
+        var rises: [[Double]] = []
         var scores: [Double] = []
         var fracs: [Double] = []
-        for i in 0...60 {
-            let d = -3 + Double(i) * 0.1
+        for i in 0...40 {
+            let d = -2 + Double(i) * 0.1
+            var row: [Double] = []
             var total: Double = 0
             var risen = 0
             for t in anchors {
@@ -1143,25 +1188,41 @@ final class EQTapContext {
                 for bin in center...(center + 3) { post += EQShared.envDB(bin: bin, gen: gen) ?? -70 }
                 for bin in (center - 5)...(center - 1) { pre += EQShared.envDB(bin: bin, gen: gen) ?? -70 }
                 let rise = min(14, max(-8, post / 4 - pre / 5))
+                row.append(rise)
                 total += rise
                 if rise > 1 { risen += 1 }
             }
-            scores.append(total / Double(anchors.count) - 0.25 * abs(d))
+            rises.append(row)
+            scores.append(total / Double(anchors.count) - 0.4 * abs(d))
             fracs.append(Double(risen) / Double(anchors.count))
         }
         var best = 0
         for i in scores.indices where scores[i] > scores[best] { best = i }
-        let bestD = -3 + Double(best) * 0.1
+        let bestD = -2 + Double(best) * 0.1
         let bestScore = scores[best]
         var second = -Double.infinity
-        for i in scores.indices where abs(Double(i - best)) >= 4 {
+        for i in scores.indices where abs(Double(i - best)) >= 5 {
             if scores[i] > second { second = scores[i] }
         }
-        guard bestScore >= 2.2, bestScore - second >= 0.9, fracs[best] >= 0.6 else { return nil }
-        if abs(bestD) > 0.2, bestScore - scores[30] < 0.9 { return nil }
+        guard bestScore >= 3.2, bestScore - second >= 1.4, fracs[best] >= 0.75 else { return nil }
+        if abs(bestD) > 0.2, bestScore - scores[20] < 1.4 { return nil }
+        // 前后两半各自的最佳偏移必须和整体一致，且在整体最佳处上升够
+        let half = anchors.count / 2
+        for range in [0..<half, half..<anchors.count] {
+            var halfBest = 0
+            var halfBestScore = -Double.infinity
+            for i in scores.indices {
+                let d = -2 + Double(i) * 0.1
+                let avg = range.reduce(0.0) { $0 + rises[i][$1] } / Double(range.count)
+                    - 0.4 * abs(d)
+                if avg > halfBestScore { halfBestScore = avg; halfBest = i }
+            }
+            let halfAtBest = range.reduce(0.0) { $0 + rises[best][$1] } / Double(range.count)
+            if abs(Double(halfBest - best)) > 3 || halfAtBest < 2.2 { return nil }
+        }
         // 峰顶抛物线插值细化到 0.05 秒粒度
         var refined = bestD
-        if best > 0, best < 60 {
+        if best > 0, best < 40 {
             let denom = scores[best - 1] - 2 * scores[best] + scores[best + 1]
             if denom < 0 {
                 let delta = 0.5 * (scores[best - 1] - scores[best + 1]) / denom * 0.1
@@ -1169,8 +1230,9 @@ final class EQTapContext {
             }
         }
         var advance = (-refined * 20).rounded() / 20
-        if abs(advance) < 0.1 { advance = 0 }
-        return min(3, max(-3, advance))
+        // 0.2 秒内的偏移在测量误差里，不动它，按已对齐记 0
+        if abs(advance) < 0.2 { advance = 0 }
+        return (min(2, max(-2, advance)), anchors.count)
     }
     static let lyricColorPresets: [LyricColorPreset] = [
         LyricColorPreset(name: "翠绿", hex: "34D399"),
@@ -2196,7 +2258,7 @@ final class EQTapContext {
         maybeAlignLyrics()
     }
     // 歌词源和实际音频版本不一致时的时长缩放：只认真速度差版本（加速/慢放，
-    // 时长差 >= 10 秒且比例偏离 >= 3.5%）才整轴按时长比缩放。以前差 >= 4 秒
+    // 时长差 >= 12 秒且比例偏离 >= 5%）才整轴按时长比缩放。以前差 >= 4 秒
     // 就缩放是系统性错位源：音源音频常比平台标注多几秒前奏/尾奏静音或淡出，
     // 那是恒定偏移不是速度差，缩放会让误差随播放进度成比例放大（越唱越偏）。
     // 恒定偏移交给人声能量自动校准测，不在这里猜。
@@ -2208,11 +2270,11 @@ final class EQTapContext {
         lyricAlignCheckedDuration = actual
         let meta = cur.durationSec
         var scale = 1.0
-        if meta > 30, abs(actual - meta) >= 10 {
+        if meta > 30, abs(actual - meta) >= 12 {
             let ratio = actual / meta
             let lastTime = lyricBaseLines.last?.time ?? 0
-            if ratio >= 0.85, ratio <= 1.18, abs(ratio - 1) >= 0.035,
-               lastTime > meta * 0.6, lastTime <= meta + 15 {
+            if ratio >= 0.88, ratio <= 1.15, abs(ratio - 1) >= 0.05,
+               lastTime > meta * 0.75, lastTime <= meta + 10 {
                 scale = ratio
             }
         }
@@ -3349,16 +3411,24 @@ enum LyricsAPI {
             for cand in await searchMatches(plat, song).prefix(2) {
                 if cand.source == song.source, cand.rawId == song.rawId, !song.rawId.isEmpty { continue }
                 let lines = await fetchOwn(cand)
-                if usable(lines) { return merged(lines) }
+                if usable(lines), fitsDuration(lines, song) { return merged(lines) }
             }
         }
         if !sources.isEmpty,
            let text = await SourceEngine.shared.fetchLyric(song: song, sources: sources) {
             let lines = parseAny(text)
-            if usable(lines) { return merged(lines) }
+            if usable(lines), fitsDuration(lines, song) { return merged(lines) }
         }
         // 都补不到：本平台至少有一句正文就显示它，只有制作信息就显示暂无歌词
         return bodyLineCount(own) >= 1 ? own : []
+    }
+
+    // 补抓歌词的时长合理性：最后一句时刻不能明显超出本曲时长，也不能
+    // 只到一半就结束（那是另一版本/剪辑版的歌词，套上整首错位）。
+    // 本曲时长未知时不拦。音源脚本补抓没有歌名歌手校验，靠这条兜底。
+    static func fitsDuration(_ lines: [LyricLine], _ song: Song) -> Bool {
+        guard song.durationSec > 30, let last = lines.map({ $0.time }).max() else { return true }
+        return last <= song.durationSec + 8 && last >= song.durationSec * 0.45
     }
 
     // 标题/歌手归一化：小写、截掉括号版本后缀（Live/伴奏/feat 等标注都在
@@ -3380,6 +3450,13 @@ enum LyricsAPI {
     // + 时长（差 6 秒内，越接近分越高）；任一硬条件不过直接淘汰。
     // 时长未知时要求歌名歌手都精确对上。
     static func matchScore(_ cand: Song, _ target: Song) -> Double? {
+        // 版本标注必须一致：normName 会截掉括号后缀，Live/伴奏/加速版
+        // 时长接近时会被当成录音室版补抓进来，歌词整首对不上
+        let versionKeys = ["live", "现场", "伴奏", "纯音乐", "instrumental", "remix",
+                           "dj版", "加速", "慢放", "翻唱", "cover", "清唱", "demo", "试听"]
+        let candTitle = cand.title.lowercased()
+        let targetTitle = target.title.lowercased()
+        for k in versionKeys where candTitle.contains(k) != targetTitle.contains(k) { return nil }
         let ct = normName(cand.title)
         let tt = normName(target.title)
         if ct.isEmpty || tt.isEmpty { return nil }
@@ -4990,7 +5067,7 @@ struct SettingsView: View {
                             p.recalibrateCurrentLyric()
                         }
                     }
-                    Text("播放时自动听人声进入的时机，和歌词句首对齐测出偏移，每首歌单独记住，下次播放直接用；测不出可信偏移就不校准，不会乱调。觉得不准就点「重新校准当前歌曲」，清掉记录后听到的部分重新测。关掉后不校准、也不应用已存的校准。点歌词跳转、灵动岛和小组件都按校准后的时刻走。")
+                    Text("播放时自动听人声进入的时机，和歌词句首对齐测出偏移，每首歌单独记住，下次播放直接用；测出后还要隔一段时间复测一致才应用，测不出可信偏移就不校准，不会乱调；旧版本存的校准已全部清掉重测。觉得不准就点「重新校准当前歌曲」，清掉记录后听到的部分重新测。关掉后不校准、也不应用已存的校准。点歌词跳转、灵动岛和小组件都按校准后的时刻走。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("自定义背景"){
