@@ -633,6 +633,9 @@ final class EQTapContext {
 // 现在只有进度条和歌词两个小视图观察 clock，其余页面不再被进度刷新牵连。
 @MainActor final class PlaybackClock: ObservableObject {
     @Published var progress: Double = 0
+    // 真实播放秒数（定时器从 AVPlayer 读）：歌词判定用它，不用 progress * duration
+    // 反推（duration 在标注时长/实际时长间切换时反推会跳，歌词就错位）
+    @Published var seconds: Double = 0
 }
 
 @MainActor final class Player: ObservableObject {
@@ -671,6 +674,25 @@ final class EQTapContext {
     // 真悬浮窗，退出 App 后歌词只能显示在灵动岛和锁屏。默认开，设置里可关；
     // 关掉后灵动岛/锁屏只显示歌名歌手和控制按钮，不显示歌词
     @Published var floatingLyrics: Bool = UserDefaults.standard.object(forKey: "floatingLyrics") as? Bool ?? true
+    // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
+    @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
+    // 歌词提前/延迟校准（秒）：正 = 歌词提前显示（治歌词慢半拍），负 = 延后显示。
+    // 全局默认 + 每首歌单独记一份：版本对不上的歌调一次就记住，不连累别的歌
+    @Published var lyricAdvanceGlobal: Double = UserDefaults.standard.double(forKey: "lyricAdvanceGlobal")
+    @Published var lyricAdvanceOverrides: [String: Double] = Player.loadLyricAdvanceOverrides()
+    // 歌词原始时间轴（未缩放）与对齐缩放：实际音频时长和平台标注时长差很多
+    // （不同版本/剪辑）时按时长比整体缩放，原始轴留着避免反复缩放叠加漂移
+    private var lyricBaseLines: [LyricLine] = []
+    private var lyricScale: Double = 1
+    private var lyricAlignSongId = ""
+    private var lyricAlignCheckedDuration: Double = 0
+    // 精确 seek 代次：新 seek/切歌作废旧 seek 的重试，免得旧目标后到把位置拽回去
+    private var seekGeneration = 0
+    private var lastSeekAttemptAt = Date.distantPast
+    // pendingSeek 的出发位置与补跳期限：区分「seek 没落稳」和「已落稳并播过去了」，
+    // 免得定时器把已经播过去的位置又拽回旧目标
+    private var pendingSeekFrom: Double = 0
+    private var pendingSeekDeadline = Date.distantPast
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
@@ -868,6 +890,77 @@ final class EQTapContext {
         if !floatingLyrics { lyricTask?.cancel(); lyricTask = nil }
         syncLiveActivity()
     }
+    // 当前生效的校准提前量：这首歌调过就用这首的，没调过用全局默认
+    var lyricAdvance: Double {
+        if let id = song?.id, let v = lyricAdvanceOverrides[id] { return v }
+        return lyricAdvanceGlobal
+    }
+    var lyricAdvanceIsPerSong: Bool {
+        guard let id = song?.id else { return false }
+        return lyricAdvanceOverrides[id] != nil
+    }
+    static func loadLyricAdvanceOverrides() -> [String: Double] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: "lyricAdvanceOverrides") else { return [:] }
+        var out: [String: Double] = [:]
+        for (k, v) in raw {
+            if let n = v as? NSNumber { out[k] = n.doubleValue }
+        }
+        return out
+    }
+    // 有歌时改的是这首歌的校准（单独保存），没歌时改全局默认。
+    // 拖滑杆时 commit = false 只存值让 App 内歌词立即跟随，松手再同步岛/小组件
+    func setLyricAdvance(_ v: Double, commit: Bool = false) {
+        let clamped = min(2, max(-2, (v * 10).rounded() / 10))
+        if let id = song?.id {
+            lyricAdvanceOverrides[id] = clamped
+            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+        } else {
+            lyricAdvanceGlobal = clamped
+            UserDefaults.standard.set(lyricAdvanceGlobal, forKey: "lyricAdvanceGlobal")
+        }
+        if commit { applyLyricCalibration() }
+    }
+    func resetLyricAdvance() {
+        if let id = song?.id, lyricAdvanceOverrides[id] != nil {
+            lyricAdvanceOverrides.removeValue(forKey: id)
+            UserDefaults.standard.set(lyricAdvanceOverrides, forKey: "lyricAdvanceOverrides")
+        } else if song == nil {
+            lyricAdvanceGlobal = 0
+            UserDefaults.standard.set(lyricAdvanceGlobal, forKey: "lyricAdvanceGlobal")
+        }
+        applyLyricCalibration()
+    }
+    func applyLyricCalibration() {
+        lastWidgetKey = ""
+        syncLiveActivity()
+    }
+    static let lyricColorPresets: [LyricColorPreset] = [
+        LyricColorPreset(name: "翠绿", hex: "34D399"),
+        LyricColorPreset(name: "天蓝", hex: "38BDF8"),
+        LyricColorPreset(name: "紫罗兰", hex: "A78BFA"),
+        LyricColorPreset(name: "粉红", hex: "EC4899"),
+        LyricColorPreset(name: "橙色", hex: "FB923C"),
+        LyricColorPreset(name: "黄色", hex: "FACC15"),
+        LyricColorPreset(name: "红色", hex: "F87171"),
+        LyricColorPreset(name: "青色", hex: "2DD4BF"),
+    ]
+    func setLyricColorHex(_ hexText: String) {
+        let cleaned = hexText.uppercased().filter { "0123456789ABCDEF".contains($0) }
+        guard cleaned.count == 6 else { return }
+        lyricColorHex = cleaned
+        UserDefaults.standard.set(lyricColorHex, forKey: "lyricColorHex")
+    }
+    func setLyricColor(_ color: Color) {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) else { return }
+        setLyricColorHex(String(format: "%02X%02X%02X",
+                                Int((r * 255).rounded()),
+                                Int((g * 255).rounded()),
+                                Int((b * 255).rounded())))
+    }
     static var bgDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -977,6 +1070,7 @@ final class EQTapContext {
             return
         }
         let key = [cur.id, playing ? "1" : "0", String(lyricLines.count),
+                   String(format: "%.2f", lyricAdvance), String(format: "%.4f", lyricScale),
                    coverColors.joined(separator: ",")].joined(separator: "|")
         // 歌词逐句变化不重写（小组件已按时间轴预排）；只有切歌/暂停/恢复/
         // 歌词加载完/拖进度（playhead 和预期差 >2.5 秒）才重写，省系统刷新额度
@@ -990,7 +1084,8 @@ final class EQTapContext {
             "title": cur.title, "artist": cur.artist, "playing": playing,
             "baseDate": Date().timeIntervalSince1970, "basePlayhead": playhead,
             "duration": duration, "colors": coverColors.isEmpty ? cur.colors : coverColors,
-            "lines": lyricLines.map { ["t": $0.time, "x": $0.text] },
+            // 小组件按真实播放时间查句：句首先减校准提前量，和 App 内亮起时刻一致
+            "lines": lyricLines.map { ["t": max(0, $0.time - lyricAdvance), "x": $0.text] },
         ]
         if let data = try? JSONSerialization.data(withJSONObject: snap) {
             suite?.set(data, forKey: "widgetSnapshot")
@@ -1072,6 +1167,16 @@ final class EQTapContext {
     private func observePlayer(_ player: AVPlayer) {
         rateObs?.invalidate(); statusObs?.invalidate(); itemObs?.invalidate()
         itemObs = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
+            if item.status == .readyToPlay {
+                Task { @MainActor in
+                    guard let self = self, self.av?.currentItem === item else { return }
+                    // item ready 前发的精确 seek 可能没落稳，ready 后补跳；
+                    // 实际时长这时才可信，顺带做歌词版本对齐检查
+                    self.applyPendingSeekIfNeeded()
+                    self.maybeAlignLyrics()
+                }
+                return
+            }
             guard item.status == .failed else { return }
             Task { @MainActor in
                 guard let self = self, self.playing, self.av?.currentItem === item else { return }
@@ -1353,9 +1458,22 @@ final class EQTapContext {
         if let t = av?.currentTime().seconds, t.isFinite { return t }
         return progress * duration
     }
+    // 歌词判定时间 = 真实播放时间 + 校准提前量（正 = 提前显示）。
+    // App 内歌词、灵动岛、小组件、点歌词落点全用同一口径，不再各算各的
+    var lyricNow: Double { playhead + lyricAdvance }
+    func currentLyricIndex(now: Double) -> Int {
+        var lo = 0
+        var hi = lyricLines.count - 1
+        var ans = -1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lyricLines[mid].time <= now { ans = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        return ans
+    }
     var currentLyric: String {
-        let now = playhead
-        return lyricLines.last(where: { $0.time <= now })?.text ?? ""
+        let idx = currentLyricIndex(now: lyricNow)
+        return idx >= 0 ? lyricLines[idx].text : ""
     }
     func playSong(_ s: Song, all: [Song]? = nil, playlist: PlaylistInfo? = nil, playlistName: String? = nil) {
         launchRandomAvailable = false
@@ -1382,7 +1500,7 @@ final class EQTapContext {
             one.queueSeq = Date().timeIntervalSince1970
             queue.append(one); index = queue.count - 1
         }
-        progress = 0; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
         handoffForCrossfade()
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
@@ -1519,9 +1637,11 @@ final class EQTapContext {
             if let player = av { observePlayer(player) }
         }
         if let target = pendingSeek {
-            pendingSeek = nil
+            // 不先清除：item 还没 ready 时零容差 seek 可能落不稳（以前清掉就
+            // 再没人补跳，点歌词/恢复位置就对不上）。落稳才清，ready 时也会补跳
             if duration > 0 { progress = min(1, target / duration) }
-            av?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            clock.seconds = target
+            preciseSeek(target)
         }
         lastPlayAt = Date(); msg = ""
         av?.play(); playing = true; startTimer(); syncLiveActivity()
@@ -1562,27 +1682,88 @@ final class EQTapContext {
             self.msg = "定时关闭时间到，已暂停播放"
         }
     }
+    // 当前播放器是不是正在播当前这首（切歌解析中 av 可能是空的/旧的，
+    // 这时 seek 旧播放器没用，要记 pendingSeek 等新歌加载完再跳）
+    private var hasCurrentPlayer: Bool {
+        av != nil && loadedSongId == (song?.id ?? "") && !loadedURL.isEmpty
+    }
+    // 精确 seek：零容差落点（默认容差在流式/VBR 音频上能差几秒，点歌词就对不上段落）。
+    // 没落稳（缓冲中被打断 finished = false）同代次内重试；切歌/新 seek 代次变化
+    // 就放弃旧目标。落稳才清 pendingSeek，并按真实时间刷新进度与歌词
+    private func preciseSeek(_ target: Double, tolerance: Double = 0, retries: Int = 3) {
+        if pendingSeek != target { pendingSeekFrom = playhead }
+        pendingSeek = target
+        lastSeekAttemptAt = Date()
+        pendingSeekDeadline = Date().addingTimeInterval(10)
+        guard let av = av else { return }
+        seekGeneration += 1
+        let generation = seekGeneration
+        let tol = CMTime(seconds: tolerance, preferredTimescale: 1000)
+        av.seek(to: CMTime(seconds: target, preferredTimescale: 1000),
+                toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+            Task { @MainActor in
+                guard let self = self, self.seekGeneration == generation, self.av === av else { return }
+                if finished {
+                    if self.pendingSeek == target { self.pendingSeek = nil }
+                    let t = av.currentTime().seconds
+                    if t.isFinite {
+                        self.clock.seconds = t
+                        if self.duration > 0 { self.progress = min(1, max(0, t / self.duration)) }
+                    }
+                    self.syncLiveActivity()
+                } else if retries > 0 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard self.seekGeneration == generation, self.av === av else { return }
+                    self.preciseSeek(target, tolerance: tolerance, retries: retries - 1)
+                } else {
+                    // 几次都没报落稳但实际位置已到目标附近：算落稳，别再补跳拽回去；
+                    // 真没到就留着 pendingSeek，item ready/定时器在期限内再补跳
+                    let t = av.currentTime().seconds
+                    if t.isFinite, abs(t - target) <= 0.75, self.pendingSeek == target {
+                        self.pendingSeek = nil
+                        self.clock.seconds = t
+                    }
+                    self.syncLiveActivity()
+                }
+            }
+        }
+    }
+    private func applyPendingSeekIfNeeded() {
+        guard let target = pendingSeek, hasCurrentPlayer else { return }
+        if abs(playhead - target) <= 0.35 { pendingSeek = nil; return }
+        preciseSeek(target)
+    }
     func seek(_ p: Double) {
         progress = min(1, max(0, p))
-        if duration > 0, let av = av {
-            av.seek(to: CMTime(seconds: progress * duration, preferredTimescale: 600))
+        if duration > 0 {
+            let target = progress * duration
+            clock.seconds = target
+            if hasCurrentPlayer {
+                // 进度条拖动也精确落点（0.05 秒小容差换取落稳速度），歌词跟着对齐
+                preciseSeek(target, tolerance: 0.05)
+            } else {
+                pendingSeek = target
+            }
         }
         syncLiveActivity()
     }
-    // 点歌词跳到该句时间并播放；链接还没解析出来时先记下，加载完在 start 里跳
-    func seekToLyric(_ line: LyricLine) { seekToTime(line.time) }
+    // 点歌词跳到该句并播放。落点和显示判定同一口径：校准提前量下该句在
+    // line.time - lyricAdvance 时亮起，点它就跳到那个真实时间，听到和亮起是同一句
+    func seekToLyric(_ line: LyricLine) { seekToTime(line.time - lyricAdvance) }
     func seekToTime(_ t: Double) {
         guard song != nil else { return }
-        let target = max(0, t)
+        var target = max(0, t)
+        // 歌词时间超出实际音频（版本更长）时别跳到结尾触发切歌，夹到结尾前
+        if duration > 0 { target = min(target, max(0, duration - 0.5)) }
         if duration > 0 { progress = min(1, target / duration) }
-        if let av = av {
-            av.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                Task { @MainActor in self?.syncLiveActivity() }
-            }
+        clock.seconds = target
+        pendingSeek = target
+        if hasCurrentPlayer {
+            preciseSeek(target)
             lastPlayAt = Date()
-            av.play(); playing = true; startTimer()
+            av?.play(); playing = true; startTimer()
         } else {
-            pendingSeek = target
+            // 链接还没解析出来/播放器不是当前歌：记下目标，加载完在 start 里跳
             playing = true; play()
         }
         syncLiveActivity()
@@ -1671,7 +1852,7 @@ final class EQTapContext {
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
     private func restart() {
-        progress = 0; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
         handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
@@ -1679,7 +1860,7 @@ final class EQTapContext {
     }
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let s = self, s.playing, let av = s.av else { return }
                 if av.rate > 0 { s.playerDidPlay = true; s.autoSkipCount = 0; s.interruptedSongId = "" }
@@ -1700,7 +1881,25 @@ final class EQTapContext {
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
-                if s.duration > 0, t.isFinite { s.progress = min(1, t / s.duration) }
+                if t.isFinite {
+                    // 歌词判定读真实秒数（20fps 刷新，当前句/句内染色不慢半拍）
+                    s.clock.seconds = t
+                    if s.duration > 0 { s.progress = min(1, t / s.duration) }
+                }
+                s.maybeAlignLyrics()
+                // 精确 seek 没落稳：过 2 秒、期限内、且位置证明还没跳过去才补跳。
+                // 向前跳没到 = 还在目标之前；向后跳没到 = 还在出发位置之后。
+                // 已落稳并播过去的位置两种都不满足，不会被拽回旧目标
+                if let target = s.pendingSeek, s.hasCurrentPlayer,
+                   av.currentItem?.status == .readyToPlay,
+                   Date().timeIntervalSince(s.lastSeekAttemptAt) > 2 {
+                    if Date() > s.pendingSeekDeadline {
+                        s.pendingSeek = nil
+                    } else if (s.pendingSeekFrom <= target && t < target - 0.5)
+                                || (s.pendingSeekFrom > target && t >= s.pendingSeekFrom - 0.5) {
+                        s.preciseSeek(target)
+                    }
+                }
                 if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
                 if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0 {
                     // 过渡开着就提前过渡时长切下一首，两首重叠淡入淡出；
@@ -1713,23 +1912,64 @@ final class EQTapContext {
         }
     }
     func refreshLyrics() {
-        guard let cur = song else { lyricLines = []; lyricMsg = ""; return }
+        guard let cur = song else { setLyricBase([]); lyricMsg = ""; return }
         if let cached = lyricCache[cur.id] {
-            lyricLines = cached
+            setLyricBase(cached)
             lyricMsg = cached.isEmpty ? "暂无歌词" : ""
             syncLiveActivity()
             return
         }
-        lyricLines = []; lyricMsg = "歌词加载中…"
+        setLyricBase([]); lyricMsg = "歌词加载中…"
         let targetId = cur.id
         Task {
             let lines = await LyricsAPI.fetch(cur)
             self.lyricCache[targetId] = lines
             guard self.song?.id == targetId else { return }
-            self.lyricLines = lines
+            self.setLyricBase(lines)
             self.lyricMsg = lines.isEmpty ? "暂无歌词" : ""
             self.syncLiveActivity()
         }
+    }
+    private func setLyricBase(_ lines: [LyricLine]) {
+        lyricBaseLines = lines
+        lyricScale = 1
+        lyricAlignSongId = ""
+        lyricAlignCheckedDuration = 0
+        lyricLines = lines
+        maybeAlignLyrics()
+    }
+    // 歌词源和实际音频版本不一致时的自动对齐：平台标注时长 vs 实际音频时长
+    // 差 >= 4 秒且比例在 0.85-1.18（不同剪辑/速度版本），整轴（含逐字）按时长比
+    // 缩放；差得小不动（多半是片尾淡出/取整，缩放反而把本来对的歌词弄漂）。
+    // 只有前奏差、总时长接近的版本自动测不出，靠设置里每首歌校准手动对齐
+    func maybeAlignLyrics() {
+        guard let cur = song, !lyricBaseLines.isEmpty, loadedSongId == cur.id else { return }
+        guard let actual = av?.currentItem?.duration.seconds, actual.isFinite, actual > 30 else { return }
+        if lyricAlignSongId == cur.id, abs(actual - lyricAlignCheckedDuration) < 0.5 { return }
+        lyricAlignSongId = cur.id
+        lyricAlignCheckedDuration = actual
+        let meta = cur.durationSec
+        var scale = 1.0
+        if meta > 30, abs(actual - meta) >= 4 {
+            let ratio = actual / meta
+            let lastTime = lyricBaseLines.last?.time ?? 0
+            if ratio >= 0.85, ratio <= 1.18, lastTime > meta * 0.6, lastTime <= meta + 15 {
+                scale = ratio
+            }
+        }
+        if abs(scale - lyricScale) < 0.0005 { return }
+        lyricScale = scale
+        lyricLines = lyricBaseLines.map { line in
+            var copy = line
+            copy.time = line.time * scale
+            copy.end = line.end > 0 ? line.end * scale : 0
+            copy.words = line.words.map {
+                LyricWord(start: $0.start * scale, end: $0.end > 0 ? $0.end * scale : 0, text: $0.text)
+            }
+            return copy
+        }
+        lastWidgetKey = ""
+        syncLiveActivity()
     }
     func refreshCoverColors() {
         coverThumb = nil
@@ -1852,9 +2092,9 @@ final class EQTapContext {
         guard floatingLyrics, playing, duration > 0, !lyricLines.isEmpty else { return }
         let now = playhead
         guard now.isFinite,
-              let next = lyricLines.first(where: { $0.time > max(now, after) + 0.03 }) else { return }
+              let next = lyricLines.first(where: { $0.time > max(now + lyricAdvance, after) + 0.03 }) else { return }
         let lead = 0.12
-        let delay = max(0.01, next.time - lead - now)
+        let delay = max(0.01, next.time - lyricAdvance - lead - now)
         let targetId = song?.id
         lyricTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -2409,42 +2649,429 @@ struct ContentView: View {
     }
 }
 
-struct LyricLine: Identifiable { var id: Int; var time: Double; var text: String }
+struct LyricWord { var start: Double; var end: Double; var text: String }
 
+struct LyricLine: Identifiable {
+    var id: Int
+    var time: Double
+    var text: String
+    // 唱完时刻（0 = 不知道，显示时按下一句/字数估）；words 是逐字时间（有才填）
+    var end: Double = 0
+    var words: [LyricWord] = []
+}
+
+struct LyricColorPreset: Identifiable {
+    var name: String
+    var hex: String
+    var id: String { hex }
+}
+
+// 歌词解析：普通 LRC / 增强 LRC（<mm:ss.xx>逐字）/ 网易云 yrc / QQ qrc /
+// 酷狗 krc（[startMs,durMs] 逐字）统一成 LyricLine 时间轴。
+// [offset:] 全局偏移按 LRC 约定应用：正数 = 歌词提前显示（时间戳减 offset），
+// 以前直接忽略，带 offset 的歌词整首稳定错位。
 enum LyricsAPI {
+    static func parseAny(_ text: String) -> [LyricLine] {
+        if text.isEmpty { return [] }
+        // 逐字格式行首是 [startMs,durMs] 或 yrc 的 JSON 署名行，普通 LRC 是 [mm:ss.xx]
+        for raw in text.components(separatedBy: "\n").prefix(80) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("{"), line.contains("\"c\"") { return parseWordTimed(text) }
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
+            let tag = String(line[line.index(after: line.startIndex)..<close])
+            let parts = tag.split(separator: ",")
+            if parts.count == 2,
+               Double(parts[0].trimmingCharacters(in: .whitespaces)) != nil,
+               Double(parts[1].trimmingCharacters(in: .whitespaces)) != nil {
+                return parseWordTimed(text)
+            }
+            if parseTimestamp(tag) != nil { return parseLRC(text) }
+        }
+        return parseLRC(text)
+    }
+
+    // 时间戳标签：[mm:ss] / [mm:ss.x 厘秒] / [mm:ss.xx] / [mm:ss.xxx 毫秒] /
+    // [mm:ss:xx] 老格式 / [hh:mm:ss.xx]，小数位按十进制读，精度不丢
+    static func parseTimestamp(_ tag: String) -> Double? {
+        let parts = tag.trimmingCharacters(in: .whitespaces).split(separator: ":").map(String.init)
+        if parts.count == 1 {
+            guard let sec = Double(parts[0]), sec >= 0, sec < 7200 else { return nil }
+            return sec
+        }
+        if parts.count == 2 {
+            guard let m = Double(parts[0]), let sec = Double(parts[1]),
+                  m >= 0, sec >= 0, sec < 60 else { return nil }
+            return m * 60 + sec
+        }
+        if parts.count == 3 {
+            if parts[2].contains(".") {
+                guard let h = Double(parts[0]), let m = Double(parts[1]), let sec = Double(parts[2]),
+                      h >= 0, m >= 0, m < 60, sec >= 0, sec < 60 else { return nil }
+                return h * 3600 + m * 60 + sec
+            }
+            guard let m = Double(parts[0]), let sec = Double(parts[1]), let frac = Double(parts[2]),
+                  m >= 0, sec >= 0, sec < 60, frac >= 0 else { return nil }
+            return m * 60 + sec + frac / pow(10, Double(parts[2].count))
+        }
+        return nil
+    }
+
     static func parseLRC(_ text: String) -> [LyricLine] {
-        var out: [LyricLine] = []
+        var rawLines: [LyricLine] = []
+        var markers: [Double] = []
+        var offsetMs: Double = 0
+        let metaKeys: Set<String> = ["ti", "ar", "al", "by", "length", "offset", "re", "ve",
+                                     "id", "hash", "sign", "total", "qq", "kana", "language"]
         for raw in text.components(separatedBy: "\n") {
-            var rest = raw
+            var rest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             var times: [Double] = []
             while rest.hasPrefix("[") {
                 guard let close = rest.firstIndex(of: "]") else { break }
                 let tag = String(rest[rest.index(after: rest.startIndex)..<close])
-                let parts = tag.split(separator: ":").map(String.init)
-                if parts.count == 2, let m = Double(parts[0]), let sec = Double(parts[1]) {
-                    times.append(m * 60 + sec)
+                let lower = tag.lowercased()
+                if lower.hasPrefix("offset:") {
+                    let value = String(tag.dropFirst("offset:".count)).trimmingCharacters(in: .whitespaces)
+                    if let ms = Double(value) { offsetMs = min(30000, max(-30000, ms)) }
+                } else if let t = parseTimestamp(tag) {
+                    times.append(t)
+                } else if let colon = tag.firstIndex(of: ":"),
+                          metaKeys.contains(String(tag[..<colon]).lowercased()) {
+                    // 元数据标签，跳过
+                } else {
+                    // 不是时间/元数据标签（如歌词正文的 [合唱]），留作正文
+                    break
                 }
                 rest = String(rest[rest.index(after: close)...])
             }
-            let line = rest.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || times.isEmpty { continue }
-            for t in times { out.append(LyricLine(id: out.count, time: t, text: line)) }
+            if times.isEmpty { continue }
+            let parsed = parseEnhancedWords(rest, lineTime: times[0])
+            if parsed.text.trimmingCharacters(in: .whitespaces).isEmpty {
+                // 空行时间戳 = 上一句唱完/间奏开始，留作句尾标记
+                markers.append(contentsOf: times)
+                continue
+            }
+            for t in times {
+                let shift = t - times[0]
+                let shiftedWords = parsed.words.map {
+                    LyricWord(start: $0.start + shift, end: $0.end > 0 ? $0.end + shift : 0, text: $0.text)
+                }
+                rawLines.append(LyricLine(id: rawLines.count, time: t, text: parsed.text,
+                                          end: shiftedWords.last?.end ?? 0, words: shiftedWords))
+            }
         }
-        return out.sorted { $0.time < $1.time }.enumerated().map { LyricLine(id: $0.offset, time: $0.element.time, text: $0.element.text) }
+        let shift = -offsetMs / 1000
+        return finalize(shifted(rawLines, by: shift), markers: markers.map { max(0, $0 + shift) })
     }
+
+    // 增强 LRC 逐字：<mm:ss.xx>字<mm:ss.xx>字，剥标签留逐字时间
+    static func parseEnhancedWords(_ rest: String, lineTime: Double) -> (text: String, words: [LyricWord]) {
+        var segments: [(start: Double, text: String)] = []
+        var currentStart: Double? = nil
+        var buffer = ""
+        var foundTag = false
+        var idx = rest.startIndex
+        while idx < rest.endIndex {
+            if rest[idx] == "<", let close = rest[idx...].firstIndex(of: ">") {
+                let tag = String(rest[rest.index(after: idx)..<close])
+                if let t = parseTimestamp(tag) {
+                    foundTag = true
+                    if !buffer.isEmpty || currentStart != nil {
+                        segments.append((currentStart ?? lineTime, buffer))
+                    }
+                    currentStart = t
+                    buffer = ""
+                    idx = rest.index(after: close)
+                    continue
+                }
+            }
+            buffer.append(rest[idx])
+            idx = rest.index(after: idx)
+        }
+        if !foundTag {
+            return (rest.trimmingCharacters(in: .whitespaces), [])
+        }
+        segments.append((currentStart ?? lineTime, buffer))
+        var words: [LyricWord] = []
+        for i in segments.indices {
+            let end = i + 1 < segments.count ? segments[i + 1].start : 0
+            words.append(LyricWord(start: segments[i].start, end: end, text: segments[i].text))
+        }
+        words = trimmedWords(words)
+        return (words.map { $0.text }.joined(), words)
+    }
+
+    // 逐字格式：yrc (startMs,durMs,0)字 / qrc 字(startMs,durMs) /
+    // krc <offsetMs,durMs,0>字，行首统一 [startMs,durMs]
+    static func parseWordTimed(_ text: String) -> [LyricLine] {
+        var rawLines: [LyricLine] = []
+        var markers: [Double] = []
+        var offsetMs: Double = 0
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("{") {
+                if let credit = parseYrcCredit(line) {
+                    rawLines.append(LyricLine(id: rawLines.count, time: credit.time, text: credit.text))
+                }
+                continue
+            }
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
+            let tag = String(line[line.index(after: line.startIndex)..<close])
+            let rest = String(line[line.index(after: close)...])
+            let tagParts = tag.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard tagParts.count == 2, let startMs = Double(tagParts[0]), let durMs = Double(tagParts[1]) else {
+                if tag.lowercased().hasPrefix("offset:") {
+                    let value = String(tag.dropFirst("offset:".count)).trimmingCharacters(in: .whitespaces)
+                    if let ms = Double(value) { offsetMs = min(30000, max(-30000, ms)) }
+                }
+                continue
+            }
+            let lineStart = startMs / 1000
+            let lineDur = durMs / 1000
+            let words = parseTimedWords(rest, lineStart: lineStart)
+            let lineText = words.map { $0.text }.joined().trimmingCharacters(in: .whitespaces)
+            if lineText.isEmpty {
+                let plain = rest.trimmingCharacters(in: .whitespaces)
+                if plain.isEmpty {
+                    markers.append(lineStart)
+                } else {
+                    rawLines.append(LyricLine(id: rawLines.count, time: lineStart, text: plain,
+                                              end: lineDur > 0 ? lineStart + lineDur : 0))
+                }
+                continue
+            }
+            var end = lineDur > 0 ? lineStart + lineDur : 0
+            if let lastEnd = words.last?.end, lastEnd > end { end = lastEnd }
+            rawLines.append(LyricLine(id: rawLines.count, time: words.first?.start ?? lineStart,
+                                      text: lineText, end: end, words: words))
+        }
+        let shift = -offsetMs / 1000
+        return finalize(shifted(rawLines, by: shift), markers: markers.map { max(0, $0 + shift) })
+    }
+
+    static func parseTimedWords(_ rest: String, lineStart: Double) -> [LyricWord] {
+        let chars = Array(rest)
+        // 0 = krc <offset,dur,0>字，1 = yrc (start,dur,0)字，2 = qrc 字(start,dur)
+        var mode = 2
+        if rest.contains("<") { mode = 0 }
+        else if rest.trimmingCharacters(in: .whitespaces).hasPrefix("(") { mode = 1 }
+        var words: [LyricWord] = []
+        var buffer = ""
+        var pendingStart: Double? = nil
+        var pendingEnd: Double = 0
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            let isOpen = (mode == 0 && c == "<") || (mode != 0 && c == "(")
+            if isOpen, let token = timedToken(chars, i, mode == 0 ? ">" : ")") {
+                if mode == 2 {
+                    // qrc：字在时间戳前面
+                    if !buffer.isEmpty {
+                        let start = token.values[0] / 1000
+                        words.append(LyricWord(start: start, end: start + token.values[1] / 1000, text: buffer))
+                        buffer = ""
+                    }
+                } else {
+                    let start = mode == 0 ? lineStart + token.values[0] / 1000 : token.values[0] / 1000
+                    if !buffer.isEmpty {
+                        words.append(LyricWord(start: pendingStart ?? lineStart,
+                                               end: pendingStart == nil ? start : pendingEnd, text: buffer))
+                        buffer = ""
+                    }
+                    pendingStart = start
+                    pendingEnd = start + token.values[1] / 1000
+                }
+                i = token.endIndex + 1
+            } else {
+                buffer.append(c)
+                i += 1
+            }
+        }
+        if !buffer.trimmingCharacters(in: .whitespaces).isEmpty || (mode != 2 && !buffer.isEmpty) {
+            if mode == 2 {
+                words.append(LyricWord(start: words.last?.end ?? lineStart, end: 0, text: buffer))
+            } else if let start = pendingStart {
+                words.append(LyricWord(start: start, end: pendingEnd, text: buffer))
+            }
+        }
+        return trimmedWords(words)
+    }
+
+    // 括号内 (数字,数字[,数字]) 才算时间戳，歌词正文里的括号不当时间戳吞掉
+    static func timedToken(_ chars: [Character], _ open: Int, _ closeChar: Character)
+        -> (values: [Double], endIndex: Int)? {
+        var j = open + 1
+        var inside = ""
+        while j < chars.count, j - open <= 40 {
+            if chars[j] == closeChar {
+                let parts = inside.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+                let values = parts.map { Double($0) }
+                if parts.count == 2 || parts.count == 3, values.allSatisfy({ $0 != nil }) {
+                    return (values.compactMap { $0 }, j)
+                }
+                return nil
+            }
+            inside.append(chars[j])
+            j += 1
+        }
+        return nil
+    }
+
+    // yrc 开头的 JSON 署名行 {"t":毫秒,"c":[{"tx":"作词: "},...]}
+    static func parseYrcCredit(_ line: String) -> LyricLine? {
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let text = PlatformAPI.dicts(obj["c"]).map { PlatformAPI.str($0["tx"]) }
+            .filter { !$0.isEmpty }.joined().trimmingCharacters(in: .whitespaces)
+        if text.isEmpty { return nil }
+        return LyricLine(id: 0, time: doubleValue(obj["t"]) / 1000, text: text)
+    }
+
+    static func trimmedWords(_ words: [LyricWord]) -> [LyricWord] {
+        var out = words.filter { !$0.text.isEmpty }
+        if !out.isEmpty {
+            out[0].text = String(out[0].text.drop(while: { $0 == " " || $0 == "\t" }))
+            out[out.count - 1].text = String(out[out.count - 1].text.reversed()
+                .drop(while: { $0 == " " || $0 == "\t" }).reversed())
+            out = out.filter { !$0.text.isEmpty }
+        }
+        return out
+    }
+
+    static func shifted(_ lines: [LyricLine], by shift: Double) -> [LyricLine] {
+        if shift == 0 { return lines }
+        return lines.map { line in
+            var copy = line
+            copy.time = max(0, line.time + shift)
+            copy.end = line.end > 0 ? max(0, line.end + shift) : 0
+            copy.words = line.words.map {
+                LyricWord(start: max(0, $0.start + shift), end: $0.end > 0 ? max(0, $0.end + shift) : 0, text: $0.text)
+            }
+            return copy
+        }
+    }
+
+    // 统一收尾：排序、去重、句尾补全、id = 下标（高亮判定靠这个不变量）
+    static func finalize(_ input: [LyricLine], markers: [Double] = []) -> [LyricLine] {
+        var lines = input.filter {
+            $0.time.isFinite && $0.time >= 0 && $0.time < 7200
+                && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        lines.sort { a, b in
+            if a.time != b.time { return a.time < b.time }
+            return a.id < b.id
+        }
+        var deduped: [LyricLine] = []
+        for line in lines {
+            if let idx = deduped.lastIndex(where: { abs($0.time - line.time) < 0.01 && $0.text == line.text }) {
+                if deduped[idx].words.isEmpty, !line.words.isEmpty { deduped[idx] = line }
+                continue
+            }
+            deduped.append(line)
+        }
+        lines = deduped
+        for marker in markers.sorted() {
+            if let idx = lines.lastIndex(where: { $0.time < marker }) {
+                if lines[idx].end == 0 || marker < lines[idx].end { lines[idx].end = marker }
+            }
+        }
+        for i in lines.indices {
+            lines[i].id = i
+            lines[i].words.sort { $0.start < $1.start }
+            if lines[i].end <= lines[i].time { lines[i].end = 0 }
+            if lines[i].end == 0, let lastWord = lines[i].words.last, lastWord.end > lines[i].time {
+                lines[i].end = lastWord.end
+            }
+            if lines[i].end == 0, i + 1 < lines.count {
+                let next = lines[i + 1].time
+                if next > lines[i].time, next - lines[i].time <= 10 { lines[i].end = next }
+            }
+        }
+        return lines
+    }
+
+    static func doubleValue(_ v: Any?) -> Double {
+        if let n = v as? NSNumber { return n.doubleValue }
+        return Double(PlatformAPI.str(v)) ?? 0
+    }
+
+    // 汽水 sentences：单位整首统一判定。以前逐句 >10000 才当毫秒除 1000，
+    // 前 10 秒的句子被当成几千秒，整首前段全错位；逐字 words 有就一并解析
+    static func parseSodaSentences(_ obj: [String: Any], durationSec: Double) -> [LyricLine] {
+        var sentences = PlatformAPI.dicts(obj["sentences"])
+        if sentences.isEmpty, let info = obj["lyric_info"] as? [String: Any] {
+            sentences = PlatformAPI.dicts(info["sentences"])
+        }
+        if sentences.isEmpty { return [] }
+        func rawValue(_ d: [String: Any], _ keys: [String]) -> Double {
+            for k in keys where d[k] != nil { return doubleValue(d[k]) }
+            return 0
+        }
+        var maxRaw: Double = 0
+        for d in sentences {
+            maxRaw = max(maxRaw, rawValue(d, ["start_time", "startTime", "start"]))
+            maxRaw = max(maxRaw, rawValue(d, ["end_time", "endTime", "end"]))
+            for w in PlatformAPI.dicts(d["words"]) {
+                maxRaw = max(maxRaw, rawValue(w, ["start_time", "startTime", "start"]))
+            }
+        }
+        let isMs = maxRaw > 10000 || (durationSec > 0 && maxRaw > durationSec * 2)
+        let unit = isMs ? 0.001 : 1.0
+        var lines: [LyricLine] = []
+        for d in sentences {
+            let words: [LyricWord] = PlatformAPI.dicts(d["words"]).compactMap { w in
+                let wordText = PlatformAPI.str(w["text"] ?? w["word"] ?? w["sentence"])
+                if wordText.isEmpty { return nil }
+                let wordStart = rawValue(w, ["start_time", "startTime", "start"]) * unit
+                var wordEnd = rawValue(w, ["end_time", "endTime", "end"]) * unit
+                if wordEnd <= wordStart {
+                    let dur = rawValue(w, ["duration", "dur"]) * unit
+                    if dur > 0 { wordEnd = wordStart + dur }
+                }
+                return LyricWord(start: wordStart, end: wordEnd, text: wordText)
+            }
+            var text = PlatformAPI.str(d["text"] ?? d["sentence"])
+            if text.isEmpty, !words.isEmpty { text = words.map { $0.text }.joined() }
+            if text.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            var start = rawValue(d, ["start_time", "startTime", "start"]) * unit
+            if start == 0, let first = words.first { start = first.start }
+            var end = rawValue(d, ["end_time", "endTime", "end"]) * unit
+            if end <= start {
+                let dur = rawValue(d, ["duration", "dur"]) * unit
+                if dur > 0 { end = start + dur }
+            }
+            if end <= start, let last = words.last, last.end > start { end = last.end }
+            lines.append(LyricLine(id: lines.count, time: start, text: text, end: end, words: words))
+        }
+        return finalize(lines)
+    }
+
     static func fetch(_ song: Song) async -> [LyricLine] {
         let cookie = PlatformAPI.cookie(song.platform)
         do {
             switch song.source {
             case "wy":
+                // 新接口先要逐字 yrc，拿不到退回同接口 lrc，再不行走旧接口
+                if let obj = try? await PlatformAPI.http(
+                    "https://music.163.com/api/song/lyric/v1?id=\(song.rawId)&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1",
+                    cookie: cookie, referer: "https://music.163.com/") {
+                    let wordLines = parseAny(PlatformAPI.str((obj["yrc"] as? [String: Any])?["lyric"]))
+                    if !wordLines.isEmpty { return wordLines }
+                    let lrcLines = parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"]))
+                    if !lrcLines.isEmpty { return lrcLines }
+                }
                 let obj = try await PlatformAPI.http("https://music.163.com/api/song/lyric?id=\(song.rawId)&lv=1&kv=1&tv=-1",
                                                      cookie: cookie, referer: "https://music.163.com/")
-                let lrc = PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"])
-                return parseLRC(lrc)
+                return parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"]))
             case "tx":
                 let obj = try await PlatformAPI.http("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(song.rawId)&format=json&nobase64=1&g_tk=5381",
                                                      cookie: cookie, referer: "https://y.qq.com/")
-                return parseLRC(PlatformAPI.str(obj["lyric"]))
+                // 有逐字 qrc 就用逐字，否则普通 lrc（parseAny 自动识别）
+                for key in ["qrc", "lyric"] {
+                    let lines = parseAny(PlatformAPI.str(obj[key]))
+                    if !lines.isEmpty { return lines }
+                }
+                return []
             case "kg":
                 let kw = PlatformAPI.q("\(song.artist) - \(song.title)")
                 let ms = Int(song.durationSec * 1000)
@@ -2452,25 +3079,108 @@ enum LyricsAPI {
                 guard let u = URL(string: url) else { return [] }
                 var req = URLRequest(url: u); req.timeoutInterval = 12
                 let (data, _) = try await URLSession.shared.data(for: req)
-                return parseLRC(String(data: data, encoding: .utf8) ?? "")
+                var text = String(data: data, encoding: .utf8) ?? ""
+                // 偶尔返回 JSON 包裹（content 可能是歌词原文或 base64）
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let content = PlatformAPI.str(obj["content"] ?? obj["lyric"])
+                    if !content.isEmpty {
+                        text = content
+                        if parseAny(text).isEmpty,
+                           let decoded = Data(base64Encoded: content),
+                           let decodedText = String(data: decoded, encoding: .utf8) {
+                            text = decodedText
+                        }
+                    }
+                }
+                return parseAny(text)
             case "qs":
                 let obj = try await PlatformAPI.sodaHTTP("/luna/pc/track/lyric", [("track_id", song.rawId)], cookie)
                 var text = PlatformAPI.str(obj["lyric"])
                 if text.isEmpty { text = PlatformAPI.str((obj["lyric_info"] as? [String: Any])?["lyric"]) }
-                if text.isEmpty {
-                    let sentences = PlatformAPI.dicts(obj["sentences"])
-                    return sentences.enumerated().compactMap { i, d in
-                        let t = PlatformAPI.str(d["text"] ?? d["sentence"])
-                        if t.isEmpty { return nil }
-                        let start = Double(PlatformAPI.int(d["start_time"] ?? d["startTime"]))
-                        return LyricLine(id: i, time: start > 10000 ? start / 1000 : start, text: t)
-                    }
+                if !text.isEmpty {
+                    let lines = parseAny(text)
+                    if !lines.isEmpty { return lines }
                 }
-                return parseLRC(text)
+                return parseSodaSentences(obj, durationSec: song.durationSec)
             default:
                 return []
             }
         } catch { return [] }
+    }
+}
+
+// 当前句进度染色：已唱部分用所选颜色，未唱白色，正在唱的字按进度混色过渡
+enum LyricPaint {
+    static func components(_ hexText: String) -> (r: Double, g: Double, b: Double) {
+        var v: UInt64 = 0
+        Scanner(string: hexText).scanHexInt64(&v)
+        return (Double((v >> 16) & 255) / 255, Double((v >> 8) & 255) / 255, Double(v & 255) / 255)
+    }
+    static func attributed(text: String, fraction: Double, hexText: String, fontSize: CGFloat) -> AttributedString {
+        let chars = Array(text)
+        if chars.isEmpty { return AttributedString("") }
+        let sung = min(1, max(0, fraction)) * Double(chars.count)
+        let full = Int(sung.rounded(.down))
+        let partial = sung - Double(full)
+        let c = components(hexText)
+        var out = AttributedString("")
+        for (i, ch) in chars.enumerated() {
+            var piece = AttributedString(String(ch))
+            piece.font = .system(size: fontSize, weight: .bold)
+            if i < full {
+                piece.foregroundColor = Color(red: c.r, green: c.g, blue: c.b)
+            } else if i == full, partial > 0.02 {
+                piece.foregroundColor = Color(red: 1 + (c.r - 1) * partial,
+                                              green: 1 + (c.g - 1) * partial,
+                                              blue: 1 + (c.b - 1) * partial)
+            } else {
+                piece.foregroundColor = .white
+            }
+            out = out + piece
+        }
+        return out
+    }
+    // 句内进度 0-1：有逐字时间按字算（长音字占时久，染色跟着唱速走）；
+    // 没有按时间比例，句尾未知时按字数估唱完时刻，不让染色在间奏里慢慢爬
+    static func fraction(line: LyricLine, nextTime: Double?, duration: Double, now: Double) -> Double {
+        if now <= line.time { return 0 }
+        if !line.words.isEmpty {
+            let total = line.words.reduce(0) { $0 + $1.text.count }
+            if total > 0 {
+                var sung: Double = 0
+                for i in line.words.indices {
+                    let word = line.words[i]
+                    var wordEnd = word.end
+                    if wordEnd <= word.start {
+                        if i + 1 < line.words.count { wordEnd = line.words[i + 1].start }
+                        else if line.end > word.start { wordEnd = line.end }
+                        else { wordEnd = word.start + 0.4 }
+                    }
+                    if now >= wordEnd {
+                        sung += Double(word.text.count)
+                    } else if now > word.start {
+                        sung += Double(word.text.count)
+                            * min(1, (now - word.start) / max(0.05, wordEnd - word.start))
+                        break
+                    } else {
+                        break
+                    }
+                }
+                return min(1, sung / Double(total))
+            }
+        }
+        var end = line.end
+        if end <= line.time {
+            if let next = nextTime, next > line.time, next - line.time <= 10 {
+                end = next
+            } else {
+                end = line.time + min(8, max(2.5, Double(line.text.count) * 0.4))
+            }
+        }
+        if duration > 0 { end = min(end, duration) }
+        if end <= line.time { return 1 }
+        return min(1, max(0, (now - line.time) / (end - line.time)))
     }
 }
 
@@ -2481,9 +3191,11 @@ struct LyricsView: View {
     @State private var manualUntil = Date.distantPast
     private var boxHeight: CGFloat { expanded ? max(330, UIScreen.main.bounds.height * 0.44) : 156 }
     var body: some View {
-        let now = clock.progress * p.duration
+        // 当前句判定用真实播放秒数 + 校准提前量（以前 progress * duration 反推，
+        // duration 口径一变就跳，段落跟不上）；clock 20fps 刷新，染色也跟着走
+        let now = clock.seconds + p.lyricAdvance
         let lines = p.lyricLines
-        let cur = lines.lastIndex(where: { $0.time <= now }) ?? -1
+        let cur = p.currentLyricIndex(now: now)
         Group {
             if lines.isEmpty {
                 Text(p.song == nil ? "" : (p.lyricMsg.isEmpty ? "暂无歌词" : p.lyricMsg))
@@ -2495,15 +3207,29 @@ struct LyricsView: View {
                         LazyVStack(alignment: .leading, spacing: expanded ? 16 : 8) {
                             ForEach(lines) { line in
                                 Button { Haptics.tap(); p.seekToLyric(line) } label: {
-                                    Text(line.text)
-                                        .font(.system(size: line.id == cur ? (expanded ? 36 : 24) : (expanded ? 27 : 19), weight: .bold))
-                                        .foregroundStyle(.white.opacity(line.id == cur ? 1 : 0.45))
-                                        .blur(radius: line.id == cur ? 0 : 0.8)
-                                        .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.vertical, 2)
-                                        .contentShape(Rectangle())
+                                    Group {
+                                        if line.id == cur {
+                                            // 当前句按句内进度染色：已唱变所选颜色，未唱白色
+                                            Text(LyricPaint.attributed(
+                                                text: line.text,
+                                                fraction: LyricPaint.fraction(
+                                                    line: line,
+                                                    nextTime: line.id + 1 < lines.count ? lines[line.id + 1].time : nil,
+                                                    duration: p.duration, now: now),
+                                                hexText: p.lyricColorHex,
+                                                fontSize: expanded ? 36 : 24))
+                                        } else {
+                                            Text(line.text)
+                                                .font(.system(size: expanded ? 27 : 19, weight: .bold))
+                                                .foregroundStyle(.white.opacity(0.45))
+                                        }
+                                    }
+                                    .blur(radius: line.id == cur ? 0 : 0.8)
+                                    .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .id(line.id)
@@ -3762,6 +4488,63 @@ struct SettingsView: View {
                          : "选时长后开始计时，到点淡出暂停播放（睡眠定时器）。只在本次打开 App 期间有效，重启后自动关闭。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text("退出 App 后在灵动岛和锁屏显示实时歌词（长按灵动岛展开看当前句）。iOS 不允许第三方 App 在其他 App 上方悬浮窗，灵动岛/锁屏就是系统给的悬浮位置。关掉后灵动岛/锁屏只显示歌名歌手和播放按钮。需要在系统设置里允许 C Music 的实时活动。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("歌词") {
+                    Text("进度颜色").font(.subheadline)
+                    HStack(spacing: 10) {
+                        ForEach(Player.lyricColorPresets) { preset in
+                            Button {
+                                Haptics.tap()
+                                p.setLyricColorHex(preset.hex)
+                            } label: {
+                                Circle()
+                                    .fill(hex(preset.hex))
+                                    .frame(width: 30, height: 30)
+                                    .overlay(Circle().stroke(
+                                        Color.primary.opacity(p.lyricColorHex == preset.hex ? 0.9 : 0.15),
+                                        lineWidth: p.lyricColorHex == preset.hex ? 3 : 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(preset.name)
+                        }
+                    }
+                    ColorPicker("自定义颜色", selection: Binding(
+                        get: { hex(p.lyricColorHex) },
+                        set: { p.setLyricColor($0) }), supportsOpacity: false)
+                    Text(LyricPaint.attributed(text: "已唱的部分会变成这个颜色", fraction: 0.5,
+                                               hexText: p.lyricColorHex, fontSize: 17))
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                    Text("播放页当前句按唱到的进度染色：唱过的字变色，没唱到的保持白色。有逐字歌词的歌按字走，没有的按句内时间走。颜色选择会保存。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Text("歌词校准")
+                        Spacer()
+                        Text(p.lyricAdvance == 0 ? "0 秒" : String(format: "%+.1f 秒", p.lyricAdvance))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(get: { p.lyricAdvance },
+                                          set: { p.setLyricAdvance($0) }),
+                           in: -2...2, step: 0.1) { editing in
+                        if !editing { p.applyLyricCalibration() }
+                    }
+                    HStack {
+                        Text("延后").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("提前").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if p.lyricAdvanceIsPerSong {
+                        Button("这首歌恢复默认校准") {
+                            Haptics.tap()
+                            p.resetLyricAdvance()
+                        }
+                    }
+                    Text(p.song == nil
+                         ? "歌词慢半拍就往「提前」调，快了往「延后」调。现在没在播歌，调的是默认校准；播歌时调只记当前这首（版本对不上的歌调一次就记住），不影响别的歌。点歌词跳转也按校准后的时刻落点。"
+                         : "歌词慢半拍就往「提前」调，快了往「延后」调。现在调的是当前这首歌的校准，会单独保存记住，不影响别的歌。点歌词跳转也按校准后的时刻落点。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("自定义背景"){
