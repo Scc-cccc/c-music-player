@@ -815,6 +815,10 @@ final class EQTapContext {
     // 免得定时器把已经播过去的位置又拽回旧目标
     private var pendingSeekFrom: Double = 0
     private var pendingSeekDeadline = Date.distantPast
+    // 一次 seek 是否还在飞（completion 没回来）。在飞时不许补跳重发
+    // （重发会取消在飞的 seek 从头缓冲，零容差 seek 慢时被反复打断
+    // 永远落不稳），歌词高亮也冻结在 seek 前位置，不抢跑到目标句
+    private var seekInFlight = false
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
@@ -1800,7 +1804,7 @@ final class EQTapContext {
             one.queueSeq = Date().timeIntervalSince1970
             queue.append(one); index = queue.count - 1
         }
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false
         handoffForCrossfade()
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
@@ -1883,6 +1887,8 @@ final class EQTapContext {
         // 恢复被占用/打断的当前歌：已加载的播放器还在就同位置直接续播，
         // 不重新解析、不换链接；播放器被清掉/链接坏了就按记下的位置重新加载这首
         if resumingInterrupted, pendingSeek == nil, interruptedPosition > 0 {
+            pendingSeekFrom = playhead
+            pendingSeekDeadline = Date().addingTimeInterval(10)
             pendingSeek = interruptedPosition
         }
         if let av = av, loadedSongId == cur.id, !loadedURL.isEmpty,
@@ -1945,7 +1951,6 @@ final class EQTapContext {
             // 不先清除：item 还没 ready 时零容差 seek 可能落不稳（以前清掉就
             // 再没人补跳，点歌词/恢复位置就对不上）。落稳才清，ready 时也会补跳
             if duration > 0 { progress = min(1, target / duration) }
-            clock.seconds = target
             preciseSeek(target)
         }
         lastPlayAt = Date(); msg = ""
@@ -1993,24 +1998,37 @@ final class EQTapContext {
         av != nil && loadedSongId == (song?.id ?? "") && !loadedURL.isEmpty
     }
     // 精确 seek：零容差落点（默认容差在流式/VBR 音频上能差几秒，点歌词就对不上段落）。
-    // 没落稳（缓冲中被打断 finished = false）同代次内重试；切歌/新 seek 代次变化
-    // 就放弃旧目标。落稳才清 pendingSeek，并按真实时间刷新进度与歌词
+    // 没落稳（finished = false）或落点离目标 > 0.75 秒时同代次内重试；
+    // 切歌/新 seek 代次变化就放弃旧目标。落稳才清 pendingSeek，并按
+    // 真实时间刷新进度与歌词（seek 完成前高亮冻结，不抢跑）。
+    // 同一目标 seek 还在飞时重复调用直接返回：定时器补跳/item ready
+    // 补跳若重发，会取消在飞的 seek 从头来，慢网络下永远落不稳，
+    // 这是点歌词后对不上的主因之一。补跳期限只在新目标时设定，
+    // 重试不许顺延，否则 10 秒上限永远到不了。
     private func preciseSeek(_ target: Double, tolerance: Double = 0, retries: Int = 3) {
-        if pendingSeek != target { pendingSeekFrom = playhead }
+        if seekInFlight, pendingSeek == target { return }
+        if pendingSeek != target {
+            pendingSeekFrom = playhead
+            pendingSeekDeadline = Date().addingTimeInterval(10)
+        }
         pendingSeek = target
         lastSeekAttemptAt = Date()
-        pendingSeekDeadline = Date().addingTimeInterval(10)
         guard let av = av else { return }
         seekGeneration += 1
         let generation = seekGeneration
+        seekInFlight = true
         let tol = CMTime(seconds: tolerance, preferredTimescale: 1000)
         av.seek(to: CMTime(seconds: target, preferredTimescale: 1000),
                 toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
             Task { @MainActor in
                 guard let self = self, self.seekGeneration == generation, self.av === av else { return }
-                if finished {
+                self.seekInFlight = false
+                let t = av.currentTime().seconds
+                // 报落稳但实际落点离目标远（流式/VBR 落点误差）：重试，
+                // 不许清掉 pendingSeek 就当对齐了
+                let landedFar = finished && t.isFinite && abs(t - target) > 0.75
+                if finished, !landedFar {
                     if self.pendingSeek == target { self.pendingSeek = nil }
-                    let t = av.currentTime().seconds
                     if t.isFinite {
                         self.clock.seconds = t
                         if self.duration > 0 { self.progress = min(1, max(0, t / self.duration)) }
@@ -2021,9 +2039,8 @@ final class EQTapContext {
                     guard self.seekGeneration == generation, self.av === av else { return }
                     self.preciseSeek(target, tolerance: tolerance, retries: retries - 1)
                 } else {
-                    // 几次都没报落稳但实际位置已到目标附近：算落稳，别再补跳拽回去；
-                    // 真没到就留着 pendingSeek，item ready/定时器在期限内再补跳
-                    let t = av.currentTime().seconds
+                    // 重试用完：位置已到目标附近算落稳；真没到就留着
+                    // pendingSeek，定时器在期限内补跳（不在飞时才补）
                     if t.isFinite, abs(t - target) <= 0.75, self.pendingSeek == target {
                         self.pendingSeek = nil
                         self.clock.seconds = t
@@ -2034,7 +2051,7 @@ final class EQTapContext {
         }
     }
     private func applyPendingSeekIfNeeded() {
-        guard let target = pendingSeek, hasCurrentPlayer else { return }
+        guard let target = pendingSeek, hasCurrentPlayer, !seekInFlight else { return }
         if abs(playhead - target) <= 0.35 { pendingSeek = nil; return }
         preciseSeek(target)
     }
@@ -2042,33 +2059,41 @@ final class EQTapContext {
         progress = min(1, max(0, p))
         if duration > 0 {
             let target = progress * duration
-            clock.seconds = target
             if hasCurrentPlayer {
                 // 进度条拖动也精确落点（0.05 秒小容差换取落稳速度），歌词跟着对齐
                 preciseSeek(target, tolerance: 0.05)
             } else {
+                pendingSeekFrom = playhead
+                pendingSeekDeadline = Date().addingTimeInterval(10)
                 pendingSeek = target
             }
         }
         syncLiveActivity()
     }
     // 点歌词跳到该句并播放。落点和显示判定同一口径：校准提前量下该句在
-    // line.time - lyricAdvance 时亮起，点它就跳到那个真实时间，听到和亮起是同一句
-    func seekToLyric(_ line: LyricLine) { seekToTime(line.time - lyricAdvance) }
+    // line.time - advance 时亮起，点它就跳到那个真实时间，听到和亮起是
+    // 同一句（只减一次，不叠加；高亮判定是 playhead + advance）。
+    // 用平滑逼近的终值 lyricAdvanceTarget 而不是途中的 lyricAdvance，
+    // 免得落点按旧值算、高亮随后平滑到新值，两边差出一段
+    func seekToLyric(_ line: LyricLine) { seekToTime(line.time - lyricAdvanceTarget) }
     func seekToTime(_ t: Double) {
         guard song != nil else { return }
         var target = max(0, t)
         // 歌词时间超出实际音频（版本更长）时别跳到结尾触发切歌，夹到结尾前
         if duration > 0 { target = min(target, max(0, duration - 0.5)) }
         if duration > 0 { progress = min(1, target / duration) }
-        clock.seconds = target
-        pendingSeek = target
+        // 不预先写 pendingSeek/clock：preciseSeek 里按出发位置记
+        // pendingSeekFrom（预先写了它会以为目标没变、出发位置留旧值，
+        // 补跳方向判断就错）；高亮等 seek 落稳再跳，不抢跑
         if hasCurrentPlayer {
             preciseSeek(target)
             lastPlayAt = Date()
             av?.play(); playing = true; startTimer()
         } else {
             // 链接还没解析出来/播放器不是当前歌：记下目标，加载完在 start 里跳
+            pendingSeekFrom = playhead
+            pendingSeekDeadline = Date().addingTimeInterval(10)
+            pendingSeek = target
             playing = true; play()
         }
         syncLiveActivity()
@@ -2157,7 +2182,7 @@ final class EQTapContext {
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
     private func restart() {
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; playerDidPlay = false
+        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false
         handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
@@ -2186,7 +2211,13 @@ final class EQTapContext {
                 s.checkPlayerStopped(av)
                 guard s.playing else { return }
                 let t = av.currentTime().seconds
-                if t.isFinite {
+                // seek 在飞时 currentTime 可能已报目标值但音频还没到，
+                // 高亮冻结在 seek 前位置，落稳回调再跳到真实时间；
+                // 在飞太久（completion 丢了）过期限 5 秒后解冻防卡死
+                if s.seekInFlight, Date() > s.pendingSeekDeadline.addingTimeInterval(5) {
+                    s.seekInFlight = false
+                }
+                if t.isFinite, !s.seekInFlight {
                     // 歌词判定读真实秒数（20fps 刷新，当前句/句内染色不慢半拍）
                     s.clock.seconds = t
                     if s.duration > 0 { s.progress = min(1, t / s.duration) }
@@ -2203,21 +2234,24 @@ final class EQTapContext {
                 }
                 s.maybeAutoCalibrate()
                 s.maybeAlignLyrics()
-                // 精确 seek 没落稳：过 2 秒、期限内、且位置证明还没跳过去才补跳。
-                // 向前跳没到 = 还在目标之前；向后跳没到 = 还在出发位置之后。
-                // 已落稳并播过去的位置两种都不满足，不会被拽回旧目标
-                if let target = s.pendingSeek, s.hasCurrentPlayer,
+                // 精确 seek 没落稳：不在飞、过 2 秒、期限内、位置离目标
+                // 还远才补跳。在飞时补跳会取消在飞的 seek 从头缓冲，
+                // 零容差 seek 本来就慢，旧逻辑每 2 秒重发一次等于永远
+                // 落不稳（点歌词后对不上的主因）。落稳后 pendingSeek
+                // 已清，不会把播过去的位置拽回来
+                if let target = s.pendingSeek, s.hasCurrentPlayer, !s.seekInFlight,
                    av.currentItem?.status == .readyToPlay,
                    Date().timeIntervalSince(s.lastSeekAttemptAt) > 2 {
                     if Date() > s.pendingSeekDeadline {
                         s.pendingSeek = nil
-                    } else if (s.pendingSeekFrom <= target && t < target - 0.5)
-                                || (s.pendingSeekFrom > target && t >= s.pendingSeekFrom - 0.5) {
+                    } else if abs(t - target) > 0.75 {
                         s.preciseSeek(target)
                     }
                 }
-                if s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
-                if let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0 {
+                // seek 在飞时 playhead 可能已报目标值：岛歌词和自动切歌
+                // 都等落稳，不抢跑（落稳回调会 syncLiveActivity）
+                if !s.seekInFlight, s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
+                if !s.seekInFlight, let item = av.currentItem, item.duration.seconds.isFinite, item.duration.seconds > 0 {
                     // 过渡开着就提前过渡时长切下一首，两首重叠淡入淡出；
                     // 顺序播放最后一首不提前切，播完正常停
                     let hasNext = s.repeatMode == 1 || s.shuffle || s.repeatMode == 2 || s.index < s.queue.count - 1
@@ -2265,7 +2299,7 @@ final class EQTapContext {
     func maybeAlignLyrics() {
         guard let cur = song, !lyricBaseLines.isEmpty, loadedSongId == cur.id else { return }
         guard let actual = av?.currentItem?.duration.seconds, actual.isFinite, actual > 30 else { return }
-        if lyricAlignSongId == cur.id, abs(actual - lyricAlignCheckedDuration) < 0.5 { return }
+        if lyricAlignSongId == cur.id, abs(actual - lyricAlignCheckedDuration) < 2 { return }
         lyricAlignSongId = cur.id
         lyricAlignCheckedDuration = actual
         let meta = cur.durationSec
