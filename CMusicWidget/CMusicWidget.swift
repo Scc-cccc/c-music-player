@@ -115,23 +115,33 @@ struct LockScreenView: View {
 struct CMusicLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: CMusicActivityAttributes.self) { context in
-            LockScreenView(state: context.state)
+            // stale = App 已被杀或长时间没同步：信息清空，不残留旧歌
+            if context.isStale {
+                EmptyView()
+            } else {
+                LockScreenView(state: context.state)
+            }
         } dynamicIsland: { context in
             DynamicIsland {
                 // 展开态封面不放 leading 侧翼：那块会被灵动岛摄像头/边缘遮挡裁切。
                 // 封面进底部全宽区，和歌名歌手歌词一排，完整显示
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: "music.note")
+                    if !context.isStale {
+                        Image(systemName: "music.note")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.leading, 6)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.leading, 6)
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    StateIcon(playing: context.state.playing)
-                        .padding(.trailing, 6)
+                    if !context.isStale {
+                        StateIcon(playing: context.state.playing)
+                            .padding(.trailing, 6)
+                    }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 8) {
+                    if !context.isStale {
+                        VStack(spacing: 8) {
                         HStack(spacing: 12) {
                             CoverView(state: context.state, size: 52)
                             VStack(alignment: .leading, spacing: 2) {
@@ -147,20 +157,27 @@ struct CMusicLiveActivity: Widget {
                             }
                             Spacer()
                         }
-                        ControlsView(state: context.state, big: 32)
-                        ProgressLine(state: context.state)
+                            ControlsView(state: context.state, big: 32)
+                            ProgressLine(state: context.state)
+                        }
+                        .padding(.horizontal, 6)
                     }
-                    .padding(.horizontal, 6)
                 }
             } compactLeading: {
-                // 紧凑态封面缩小一点并留边距，不贴摄像头/岛边缘被裁
-                CoverView(state: context.state, size: 20)
-                    .padding(.leading, 2)
+                if !context.isStale {
+                    // 紧凑态封面缩小一点并留边距，不贴摄像头/岛边缘被裁
+                    CoverView(state: context.state, size: 20)
+                        .padding(.leading, 2)
+                }
             } compactTrailing: {
-                StateIcon(playing: context.state.playing)
+                if !context.isStale {
+                    StateIcon(playing: context.state.playing)
+                }
             } minimal: {
-                Image(systemName: context.state.playing ? "music.note" : "pause.fill")
-                    .foregroundStyle(widgetHex(context.state.colors.first ?? "7C3AED"))
+                if !context.isStale {
+                    Image(systemName: context.state.playing ? "music.note" : "pause.fill")
+                        .foregroundStyle(widgetHex(context.state.colors.first ?? "7C3AED"))
+                }
             }
             .keylineTint(widgetHex(context.state.colors.first ?? "7C3AED"))
         }
