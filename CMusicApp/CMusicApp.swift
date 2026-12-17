@@ -317,6 +317,32 @@ enum EQShared {
         p.initialize(repeating: 0, count: 3)
         return p
     }()
+    // 实时音频电平（波浪进度条随节奏起伏用）：音频线程在 tap 里算 RMS 后写，
+    // 主线程读。同样裸指针，避免音频线程碰 Swift 对象。level 已归一化 0...1
+    // 并做过快攻慢放平滑；stamp 是最后一次写入的 systemUptime，主线程靠它
+    // 判断电平是否新鲜（tap 被系统旁路时电平会停更）。
+    static let levelPtr: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+        p.initialize(to: 0)
+        return p
+    }()
+    static let levelStampPtr: UnsafeMutablePointer<Double> = {
+        let p = UnsafeMutablePointer<Double>.allocate(capacity: 1)
+        p.initialize(to: 0)
+        return p
+    }()
+    static var level: Float { levelPtr.pointee }
+    static var levelStamp: Double { levelStampPtr.pointee }
+    // 音频线程调用：RMS 转 dB 再映射到 0...1（-45dB 以下算静音，-5dB 左右拉满），
+    // 涨得快（跟鼓点）、落得慢（不抖），波浪起伏才跟得上节奏又不毛躁
+    static func publishLevel(rms: Float) {
+        let db = 20 * log10(max(rms, 0.00001))
+        let norm = min(1, max(0, (db + 45) / 40))
+        let prev = levelPtr.pointee
+        let coeff: Float = norm > prev ? 0.55 : 0.18
+        levelPtr.pointee = prev + (norm - prev) * coeff
+        levelStampPtr.pointee = ProcessInfo.processInfo.systemUptime
+    }
     static func update(gains: [Float], enabled: Bool, width: Float = 0, reverb: Float = 0, decay: Float = 0) {
         for i in 0..<10 { gainsPtr[i] = i < gains.count ? gains[i] : 0 }
         paramsPtr[0] = width
@@ -481,8 +507,48 @@ final class EQTapContext {
         }
         return (l, r)
     }
+    // 算这一块音频的 RMS 电平喂给波浪进度条。独立于均衡处理：音效关掉或
+    // 原声（flat）时 process 会提前透传，但电平照样要报，波浪才不会停。
+    // 抽样算（最多约 512 个采样点）控住音频线程开销，只看前两个声道。
+    private func meter(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(bufferList)
+        let step = max(1, frames / 512)
+        var sum: Float = 0
+        var count = 0
+        if interleaved, abl.count == 1 {
+            let chs = max(1, Int(abl[0].mNumberChannels))
+            guard let data = abl[0].mData else { return }
+            let ptr = data.assumingMemoryBound(to: Float.self)
+            var frame = 0
+            while frame < frames {
+                let base = frame * chs
+                sum += ptr[base] * ptr[base]
+                count += 1
+                if chs >= 2 {
+                    sum += ptr[base + 1] * ptr[base + 1]
+                    count += 1
+                }
+                frame += step
+            }
+        } else {
+            for ch in 0..<min(2, abl.count) {
+                guard let data = abl[ch].mData else { continue }
+                let ptr = data.assumingMemoryBound(to: Float.self)
+                var frame = 0
+                while frame < frames {
+                    sum += ptr[frame] * ptr[frame]
+                    count += 1
+                    frame += step
+                }
+            }
+        }
+        guard count > 0 else { return }
+        EQShared.publishLevel(rms: sqrt(sum / Float(count)))
+    }
     func process(frames: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
-        guard frames > 0, EQShared.isEnabled else { return }
+        guard frames > 0 else { return }
+        meter(frames: frames, bufferList: bufferList)
+        guard EQShared.isEnabled else { return }
         refreshIfNeeded()
         guard !flat, state.count >= channels * EQShared.bandCount * 4 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
@@ -1948,10 +2014,12 @@ struct Vinyl: View {
 
 
 // 波浪形进度条：每首歌按歌 id 生成固定波形（同首歌每次一样），已播部分白色高亮、
-// 未播半透明；点按或拖动跳转，拖动时先预览位置、松手才真正 seek
+// 未播半透明；播放时条高随实时音频电平（EQ tap 算的 RMS）起伏，暂停落回
+// 固定波形停住；点按或拖动跳转，拖动时先预览位置、松手才真正 seek
 struct WaveProgress: View {
     var progress: Double
     var seedText: String
+    var playing: Bool
     var onScrub: (Double, Bool) -> Void
     @State private var dragging = false
     private var heights: [CGFloat] {
@@ -1977,19 +2045,33 @@ struct WaveProgress: View {
         }
     }
     var body: some View {
+        // 播放时 30fps 刷新这一小块读电平驱动起伏；暂停时 TimelineView 停表，
+        // 条高靠 animation 落回固定波形，不再动
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !playing)) { context in
         GeometryReader { geo in
             let w = geo.size.width
             let bars = heights
             let spacing: CGFloat = 3
             let barW = max(2, (w - spacing * CGFloat(bars.count - 1)) / CGFloat(bars.count))
+            // 电平新鲜（0.6 秒内 tap 有写入）就用真实电平；tap 被系统旁路
+            // （HLS/AirPlay 等）电平停更时给一个小幅呼吸量，波浪不至于僵死，
+            // 但那不是真实节奏。暂停振幅为 0，落回固定波形。
+            let fresh = ProcessInfo.processInfo.systemUptime - EQShared.levelStamp < 0.6
+            let amp: CGFloat = playing ? (fresh ? CGFloat(EQShared.level) : 0.25) : 0
+            let phase = context.date.timeIntervalSinceReferenceDate * 7
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(Array(bars.enumerated()), id: \.offset) { i, h in
                     let frac = Double(i) / Double(max(1, bars.count - 1))
+                    // 整体随电平涨落 + 每根条错相位起伏，像波浪沿进度条跑；
+                    // amp 为 0（暂停）时正好等于固定波形原高
+                    let wave = 1 + amp * (0.35 + 0.55 * CGFloat(sin(phase + Double(i) * 0.6)))
+                    let live = min(36, max(3, h * wave))
                     Capsule()
                         .fill(Color.white.opacity(frac <= progress ? 0.95 : 0.28))
-                        .frame(width: barW, height: dragging && abs(frac - progress) < 0.02 ? h + 6 : h)
+                        .frame(width: barW, height: dragging && abs(frac - progress) < 0.02 ? live + 6 : live)
                 }
             }
+            .animation(.easeOut(duration: 0.35), value: playing)
             .frame(width: w, height: geo.size.height, alignment: .center)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -2002,6 +2084,7 @@ struct WaveProgress: View {
                     Haptics.tap()
                     onScrub(min(1, max(0, Double(v.location.x / max(1, w)))), true)
                 })
+        }
         }
         .frame(height: 38)
         .accessibilityElement(children: .ignore)
@@ -2175,7 +2258,7 @@ struct ProgressSection: View {
     @State private var scrubProgress: Double? = nil
     var body: some View {
         VStack(spacing: 8) {
-            WaveProgress(progress: scrubProgress ?? clock.progress, seedText: (p.song ?? emptySong).id) { frac, ended in
+            WaveProgress(progress: scrubProgress ?? clock.progress, seedText: (p.song ?? emptySong).id, playing: p.playing) { frac, ended in
                 if ended {
                     scrubProgress = nil
                     p.seek(frac)
