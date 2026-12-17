@@ -157,6 +157,16 @@ func hex(_ s:String)->Color{
     @Published var totalBytes: Int64 = 0
     @Published var songCount: Int = 0
     private var downloading: Set<String> = []
+    // 等同一首歌下载完的回调（点歌词等本地精确 seek 用）：下载已在飞时
+    // 不重复下，挂到这里，下好统一通知
+    private var downloadWaiters: [String: [@MainActor (URL?) -> Void]] = [:]
+    // 缓存关着时点歌词定位用的临时文件目录：不算缓存、不占缓存统计，
+    // 只为 seek 落点精确，系统随时可清
+    private var seekDir: URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("seekcache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
     private var dir: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         let d = base.appendingPathComponent("songcache", isDirectory: true)
@@ -209,16 +219,19 @@ func hex(_ s:String)->Color{
     private func key(_ song: Song) -> String {
         song.id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }.joined()
     }
+    private func findFile(in folder: URL, key k: String) -> URL? {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.first {
+            $0.deletingPathExtension().lastPathComponent == k &&
+                ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 10240
+        }
+    }
     // 缓存键带音质：选了无损不能命中之前缓存的 128k 文件，反之亦然
     func localURL(for song: Song, quality: String = "320k") -> URL? {
         guard enabled else { return nil }
         let k = key(song) + "_" + quality
         guard !k.isEmpty, k != "empty" else { return nil }
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        let hit = files.first {
-            $0.deletingPathExtension().lastPathComponent == k &&
-                ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 10240
-        }
+        let hit = findFile(in: dir, key: k)
         // 命中播放就刷新文件时间，超限清理时按最久没播的先删
         if let hit = hit {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: hit.path)
@@ -233,32 +246,70 @@ func hex(_ s:String)->Color{
         }
         return nil
     }
-    // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过，失败静默（下次播再试）
+    // 点歌词定位用的本地文件：缓存文件优先，缓存关着时用临时下载文件。
+    // 不受缓存开关限制——开关管的是要不要长期存歌，不是 seek 要不要准
+    func seekLocalURL(for song: Song, preferred: String) -> URL? {
+        if let u = localURLAnyQuality(for: song, preferred: preferred) { return u }
+        for q in [preferred, "flac", "320k", "128k"] {
+            if let u = findFile(in: seekDir, key: key(song) + "_" + q) { return u }
+        }
+        return nil
+    }
+    // 播放时后台下载一份到缓存；已缓存/正在下/开关关则跳过
     func cache(song: Song, from urlString: String, quality: String = "320k") {
-        guard enabled, !urlString.hasPrefix("file:"), let url = URL(string: urlString) else { return }
+        guard enabled else { return }
+        downloadForSeek(song: song, from: urlString, quality: quality) { _ in }
+    }
+    // 下载整首到本地（缓存开着进缓存目录，关着进临时目录），下好回调本地
+    // 文件，失败回调 nil。点歌词等它下好再本地精确 seek，落点才准。
+    // 旧逻辑只用桌面 UA 下一次、失败静默：音源链接常对 UA 敏感（流式能播、
+    // 桌面 UA 下载却 403），下载永远失败，切本地校正就永远不触发，点歌词
+    // 一直是流式估算落点（内容滞后报时，歌词偏快，越靠后偏越多）。
+    // 现在桌面 UA / 无 UA / iPhone UA 轮流试，200/206 都收，文件太小不收。
+    func downloadForSeek(song: Song, from urlString: String, quality: String = "320k",
+                         completion: @escaping @MainActor (URL?) -> Void) {
+        if let local = seekLocalURL(for: song, preferred: quality) { completion(local); return }
+        guard !urlString.hasPrefix("file:"), let url = URL(string: urlString) else { completion(nil); return }
         let k = key(song) + "_" + quality
         let kbase = key(song)
-        guard !k.isEmpty, k != "empty",
-              !downloading.contains(where: { $0 == kbase + "_flac" || $0 == kbase + "_320k" || $0 == kbase + "_128k" }),
-              localURLAnyQuality(for: song, preferred: quality) == nil else { return }
+        guard !k.isEmpty, k != "empty" else { completion(nil); return }
+        if downloading.contains(where: { $0 == kbase + "_flac" || $0 == kbase + "_320k" || $0 == kbase + "_128k" }) {
+            downloadWaiters[kbase, default: []].append(completion)
+            return
+        }
         downloading.insert(k)
+        let destDir = enabled ? dir : seekDir
         Task {
-            defer { downloading.remove(k) }
-            var req = URLRequest(url: url)
-            req.setValue(PlatformAPI.desktopUA, forHTTPHeaderField: "User-Agent")
-            guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let dest = dir.appendingPathComponent("\(k).\(Self.audioExt(url: url, mime: resp.mimeType))")
-            try? FileManager.default.removeItem(at: dest)
-            do { try FileManager.default.moveItem(at: tmp, to: dest) } catch { return }
-            // 单首就比上限还大：放不下，不缓存；否则超限删最久没播的，刚下好的这首保留
-            if limitMB > 0,
-               Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > Int64(limitMB) * 1024 * 1024 {
+            var saved: URL? = nil
+            let uas: [String?] = [PlatformAPI.desktopUA, nil,
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"]
+            for ua in uas {
+                var req = URLRequest(url: url)
+                if let ua = ua { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
+                guard let (tmp, resp) = try? await URLSession.shared.download(for: req) else { continue }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let size = Int64((try? tmp.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                guard code == 200 || code == 206, size > 10240 else {
+                    try? FileManager.default.removeItem(at: tmp)
+                    continue
+                }
+                let dest = destDir.appendingPathComponent("\(k).\(Self.audioExt(url: url, mime: resp.mimeType))")
                 try? FileManager.default.removeItem(at: dest)
-                refreshStats()
-                return
+                do { try FileManager.default.moveItem(at: tmp, to: dest) } catch { continue }
+                // 单首就比缓存上限还大：不进缓存（临时定位文件不受上限管）
+                if enabled, limitMB > 0, size > Int64(limitMB) * 1024 * 1024 {
+                    try? FileManager.default.removeItem(at: dest)
+                    refreshStats()
+                    break
+                }
+                if enabled { enforceLimit(protecting: k) }
+                saved = dest
+                break
             }
-            enforceLimit(protecting: k)
+            downloading.remove(k)
+            let waiters = downloadWaiters.removeValue(forKey: kbase) ?? []
+            completion(saved)
+            for w in waiters { w(saved) }
         }
     }
     private static func audioExt(url: URL, mime: String?) -> String {
@@ -849,6 +900,9 @@ final class EQTapContext {
     // 0.6 秒内同歌同句的重复点击忽略（真想重听这句隔一下再点）
     private var lastLyricSeekKey = ""
     private var lastLyricSeekAt = Date.distantPast
+    // 等下载后本地精确跳的代次：新 seek/切歌/暂停作废旧等待，免得下好后
+    // 把位置拽到已经不要了的目标
+    private var seekWaitGeneration = 0
     // 音效（均衡器预设）：默认开 + 原声（平直不调整），设置里改，切换立即生效
     @Published var eqEnabled: Bool = UserDefaults.standard.object(forKey: "eqEnabled") as? Bool ?? true
     @Published var eqPreset: String = UserDefaults.standard.string(forKey: "eqPreset") ?? "original"
@@ -947,10 +1001,10 @@ final class EQTapContext {
         UserDefaults.standard.removeObject(forKey: "lyricAdvanceGlobal")
         // 0.3.4 自动校准门槛太松，已存偏移可能校错且永久锁定：版本标记
         // 不到 2 就把已存校准和「测不出」记录全部清掉，按新门槛重新测
-        if UserDefaults.standard.integer(forKey: "lyricCalibVersion") < 2 {
+        if UserDefaults.standard.integer(forKey: "lyricCalibVersion") < 3 {
             UserDefaults.standard.removeObject(forKey: "lyricAdvanceOverrides")
             UserDefaults.standard.removeObject(forKey: "lyricAutoCalibTried")
-            UserDefaults.standard.set(2, forKey: "lyricCalibVersion")
+            UserDefaults.standard.set(3, forKey: "lyricCalibVersion")
             lyricAdvanceOverrides = [:]
             lyricCalibTried = [:]
         }
@@ -1267,7 +1321,10 @@ final class EQTapContext {
         var advance = (-refined * 20).rounded() / 20
         // 0.2 秒内的偏移在测量误差里，不动它，按已对齐记 0
         if abs(advance) < 0.2 { advance = 0 }
-        return (min(2, max(-2, advance)), anchors.count)
+        // 正提前量（歌词比人声先亮）最容易被伴奏鼓点骗出来：句首前的
+        // 鼓点上升会被测成人声提前，存下来整首歌词偏快。正值封顶 0.6 秒，
+        // 负值（人声晚于歌词）保留 -2 秒范围
+        return (min(0.6, max(-2, advance)), anchors.count)
     }
     static let lyricColorPresets: [LyricColorPreset] = [
         LyricColorPreset(name: "翠绿", hex: "34D399"),
@@ -1836,7 +1893,7 @@ final class EQTapContext {
             one.queueSeq = Date().timeIntervalSince1970
             queue.append(one); index = queue.count - 1
         }
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
+        progress = 0; clock.seconds = 0; seekGeneration += 1; seekWaitGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
         handoffForCrossfade()
         refreshCoverColors(); refreshLyrics()
         playing = true; play()
@@ -1997,6 +2054,7 @@ final class EQTapContext {
         if outgoing != nil { beginCrossfade() } else { av?.volume = 1 }
     }
     func pause() {
+        seekWaitGeneration += 1
         sessionRetryTask?.cancel(); sessionRetryTask = nil
         forcePlayUntil = Date.distantPast; forceNextPlay = false
         wasPlayingBeforeInterruption = false
@@ -2095,13 +2153,11 @@ final class EQTapContext {
     }
     // 当前加载的是不是本地缓存文件（本地 seek 精确，流式 VBR seek 是估算）
     private var loadedIsLocalFile: Bool { loadedURL.hasPrefix("file:") }
-    // 流式格式是否容易估算落点：MP3/AAC/M4A 和未知扩展名算，FLAC/WAV/
-    // OGG 帧头带采样位置、seek 本身精确，不用切本地校正（免得白断一下）
-    private var loadedSeekIsEstimated: Bool {
-        if loadedIsLocalFile { return false }
-        let ext = URL(string: loadedURL)?.pathExtension.lowercased() ?? ""
-        return !["flac", "wav", "ogg", "opus"].contains(ext)
-    }
+    // 流式 seek 一律按估算落点处理，包括 FLAC：远程文件没有本地索引时
+    // AVPlayer 对 FLAC 同样按字节估算，旧逻辑把 flac/wav/ogg 豁免掉，
+    // 无损音质点歌词永远不切本地校正，落点误差随目标位置成比例放大
+    // （内容滞后报时 = 歌词偏快，越到后面越偏）。只有本地文件精确。
+    private var loadedSeekIsEstimated: Bool { !loadedIsLocalFile }
     // 缓存下好后切本地文件、按当前应到位置重新精确 seek：流式估算落点
     // 的内容误差在这一步真正消除。定时器每秒查一次（查缓存要扫目录，
     // 不能每 tick 查）；换歌/已切本地/过期就放弃，不拽用户位置。
@@ -2116,7 +2172,7 @@ final class EQTapContext {
               Date().timeIntervalSince(lastSeekCorrectionCheckAt) >= 1 else { return }
         lastSeekCorrectionCheckAt = Date()
         guard let cur = song,
-              let local = SongCache.shared.localURLAnyQuality(for: cur, preferred: quality) else { return }
+              let local = SongCache.shared.seekLocalURL(for: cur, preferred: quality) else { return }
         // 应到位置 = 现在报的播放位置（从点击目标按真实速度走到的地方）；
         // 切本地后精确 seek 到这里，唱到的内容和歌词高亮重新一致
         let desired = playhead
@@ -2158,42 +2214,91 @@ final class EQTapContext {
         let total = max(duration, cur.durationSec)
         if total > 0 { target = min(target, max(0, total - 0.5)) }
         if total > 0 { progress = min(1, target / total) }
-        // 高亮即时跳到点中那句：clock 先到目标，seek 在飞期间定时器
-        // 不拿旧 currentTime 覆盖它（seekInFlight 就是手动跳转标记，
-        // 定时器和点击都在主线程串行，不存在旧 tick 后到覆盖）；
-        // 落稳回调再把 clock 校到真实落点
-        clock.seconds = target
+        // 高亮即时跳到点中那句（等下载的远目标除外：那时歌词先跟着
+        // 当前音频走，下好跳过去再亮目标句，不抢跑）
         // 点歌词/拖进度时旧歌淡出层立刻停：两首叠着唱会听起来像没跳准
         finishFade()
         // 不预先写 pendingSeek：preciseSeek 里按出发位置记
         // pendingSeekFrom（预先写了它会以为目标没变、出发位置留旧值，
         // 补跳方向判断就错）；高亮等 seek 落稳再跳，不抢跑
+        seekWaitGeneration += 1
         if hasCurrentPlayer, loadedSeekIsEstimated,
-           let local = SongCache.shared.localURLAnyQuality(for: cur, preferred: quality) {
-            // 缓存已下好：直接切本地精确资产 seek，不走流式估算落点
+           let local = SongCache.shared.seekLocalURL(for: cur, preferred: quality) {
+            // 本地文件已下好：直接切本地精确资产 seek，不走流式估算落点
+            clock.seconds = target
             seekCorrectionSongId = ""
             calibSeekContaminatedSongId = ""
             pendingSeekFrom = playhead
             pendingSeekDeadline = Date().addingTimeInterval(10)
             pendingSeek = target
             start(url: local.absoluteString)
+        } else if hasCurrentPlayer, loadedSeekIsEstimated, target >= 45 {
+            // 远目标 + 流式估算落点：先流式跳过去必然偏（内容滞后报时，
+            // 歌词偏快，目标越靠后偏越多），等整首下好再跳才是准的。
+            // 等待期间当前歌继续播、歌词跟着当前音频走不抢跑，显示
+            // 「定位中…」；6 秒下不好就退回流式跳 + 下好后校正。
+            let gen = seekWaitGeneration
+            let songId = cur.id
+            let streamURL = loadedURL
+            msg = "定位中…"
+            seekCorrectionSongId = cur.id
+            seekCorrectionDeadline = Date().addingTimeInterval(600)
+            lastSeekCorrectionCheckAt = Date()
+            calibSeekContaminatedSongId = cur.id
+            EQShared.clearEnv(gen: calibGen)
+            SongCache.shared.downloadForSeek(song: cur, from: streamURL, quality: quality) { [weak self] local in
+                guard let self = self, self.seekWaitGeneration == gen,
+                      self.song?.id == songId else { return }
+                self.seekWaitGeneration += 1
+                self.msg = ""
+                if let local = local {
+                    self.seekCorrectionSongId = ""
+                    self.calibSeekContaminatedSongId = ""
+                    self.clock.seconds = target
+                    self.pendingSeekFrom = self.playhead
+                    self.pendingSeekDeadline = Date().addingTimeInterval(10)
+                    self.pendingSeek = target
+                    self.start(url: local.absoluteString)
+                } else {
+                    // 下载失败：退回流式跳，校正登记保留，下次下好再对齐
+                    self.clock.seconds = target
+                    self.preciseSeek(target)
+                    self.lastPlayAt = Date()
+                    self.av?.play(); self.playing = true; self.startTimer()
+                }
+                self.syncLiveActivity()
+            }
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard let self = self, self.seekWaitGeneration == gen,
+                      self.song?.id == songId else { return }
+                self.seekWaitGeneration += 1
+                self.msg = ""
+                self.clock.seconds = target
+                self.preciseSeek(target)
+                self.lastPlayAt = Date()
+                self.av?.play(); self.playing = true; self.startTimer()
+                self.syncLiveActivity()
+            }
         } else if hasCurrentPlayer {
+            clock.seconds = target
             preciseSeek(target)
             lastPlayAt = Date()
             av?.play(); playing = true; startTimer()
             if loadedSeekIsEstimated {
-                // 流式估算落点只是临时位置：登记等缓存下好切本地校正，
-                // 并确保整首在下载（缓存关着时下不了，校正自动过期放弃）
+                // 近目标流式估算误差小，先跳过去；登记等下载下好切本地
+                // 校正（缓存关着也下临时文件，校正不再因开关失效）
                 seekCorrectionSongId = cur.id
                 seekCorrectionDeadline = Date().addingTimeInterval(600)
                 lastSeekCorrectionCheckAt = Date()
                 calibSeekContaminatedSongId = cur.id
                 EQShared.clearEnv(gen: calibGen)
-                SongCache.shared.cache(song: cur, from: loadedURL, quality: quality)
+                SongCache.shared.downloadForSeek(song: cur, from: loadedURL, quality: quality) { _ in }
             }
         } else {
             // 链接还没解析出来/播放器不是当前歌：记下目标，加载完在 start 里跳；
             // 若最终走流式，同样登记等缓存校正（走本地则校正检查自动放弃）
+            clock.seconds = target
             pendingSeekFrom = playhead
             pendingSeekDeadline = Date().addingTimeInterval(10)
             pendingSeek = target
@@ -2288,7 +2393,7 @@ final class EQTapContext {
     func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
     func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
     private func restart() {
-        progress = 0; clock.seconds = 0; seekGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
+        progress = 0; clock.seconds = 0; seekGeneration += 1; seekWaitGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
         handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
