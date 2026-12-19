@@ -73,6 +73,7 @@ struct SongSortMenu: View {
     @Binding var modeRaw: String
     @Binding var ascending: Bool
     var onPick: (SongSortMode, Bool) -> Void = { _, _ in }
+    @State private var taps = 0
     private var currentLabel: String {
         let mode = SongSortMode(rawValue: modeRaw) ?? .original
         if mode == .original { return mode.label }
@@ -98,6 +99,7 @@ struct SongSortMenu: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "arrow.up.arrow.down")
+                    .symbolEffect(.bounce, value: taps)
                 Text(currentLabel).font(.caption)
             }
         }
@@ -107,6 +109,7 @@ struct SongSortMenu: View {
     }
     private func pick(_ mode: SongSortMode, _ asc: Bool) {
         Haptics.tap()
+        taps += 1
         modeRaw = mode.rawValue
         ascending = asc
         onPick(mode, asc)
@@ -2991,6 +2994,490 @@ struct SpringButton: ButtonStyle {
     }
 }
 
+
+// MARK: - Moments 微交互（原生 SwiftUI 实现，不引外部库）
+// 对应 UI Moments 36 个按键动画里 C Music 现有控件能用上的：
+// Play/Pause 形变、Like/Favorite 爱心弹跳 + 粒子扩散、Switch 开关、
+// Segmented 分段滑动、Slider 滑杆、Search 搜索、Refresh 刷新旋转、
+// 上下曲滑动、循环/随机形变、图标弹跳/旋转等。没有对应控件的
+// （Bookmark 书签、Notify 通知铃、Stepper 步进器）不硬造新功能。
+// 触感沿用 Haptics，布局尺寸与原控件保持一致，只加动画。
+
+// 通用按压：按下缩小 + 轻微变淡，松手弹簧回弹（Moments 的 press 效果）
+struct MomentsPressStyle: ButtonStyle {
+    var scale: CGFloat = 0.94
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .animation(.spring(response: 0.28, dampingFraction: 0.5), value: configuration.isPressed)
+    }
+}
+
+// 点赞粒子爆发：8 颗小点向外散开 + 一圈扩散环，0.55 秒淡出
+struct MomentsBurst: View {
+    var color: Color = .pink
+    @State private var go = false
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(color.opacity(go ? 0 : 0.55), lineWidth: 2)
+                .frame(width: go ? 54 : 14, height: go ? 54 : 14)
+            ForEach(0..<8, id: \.self) { i in
+                let angle = Double(i) * Double.pi / 4
+                Circle()
+                    .fill(i % 2 == 0 ? color : Color.orange.opacity(0.85))
+                    .frame(width: i % 2 == 0 ? 5 : 3.5, height: i % 2 == 0 ? 5 : 3.5)
+                    .offset(x: go ? CGFloat(cos(angle)) * 26 : 0,
+                            y: go ? CGFloat(sin(angle)) * 26 : 0)
+                    .opacity(go ? 0 : 1)
+                    .scaleEffect(go ? 0.4 : 1)
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear { withAnimation(.easeOut(duration: 0.55)) { go = true } }
+    }
+}
+
+// 扩散环（搜索展开 / 播放开始 / 头像点按的 pulse 效果）
+struct MomentsRing: View {
+    var color: Color = .white
+    var diameter: CGFloat = 40
+    @State private var go = false
+    var body: some View {
+        Circle()
+            .stroke(color.opacity(go ? 0 : 0.6), lineWidth: 2)
+            .frame(width: go ? diameter * 1.55 : diameter * 0.92,
+                   height: go ? diameter * 1.55 : diameter * 0.92)
+            .allowsHitTesting(false)
+            .onAppear { withAnimation(.easeOut(duration: 0.5)) { go = true } }
+    }
+}
+
+// Like / Favorite 爱心：收藏时形变 + 弹跳 + 粉色 + 粒子爆发，取消时缩回
+struct MomentsHeartIcon: View {
+    var active: Bool
+    var size: CGFloat = 17
+    var inactiveColor: Color = .primary
+    @State private var burst = 0
+    var body: some View {
+        Image(systemName: active ? "heart.fill" : "heart")
+            .font(.system(size: size))
+            .foregroundStyle(active ? Color.pink : inactiveColor)
+            .contentTransition(.symbolEffect(.replace))
+            .symbolEffect(.bounce, value: active)
+            .scaleEffect(active ? 1.08 : 1)
+            .animation(.spring(response: 0.32, dampingFraction: 0.42), value: active)
+            .overlay { if burst > 0 { MomentsBurst().id(burst) } }
+            .onChange(of: active) { _, now in
+                guard now else { return }
+                burst += 1
+                let mine = burst
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                    if burst == mine { burst = 0 }
+                }
+            }
+    }
+}
+
+// Play / Pause 形变：图标替换过渡 + 弹跳，开始播放时扩散一圈
+struct MomentsPlayPauseIcon: View {
+    var playing: Bool
+    var size: CGFloat
+    var color: Color = .white
+    @State private var pulse = 0
+    var body: some View {
+        Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill")
+            .font(.system(size: size))
+            .foregroundStyle(color)
+            .contentTransition(.symbolEffect(.replace))
+            .symbolEffect(.bounce, value: playing)
+            .scaleEffect(playing ? 1 : 0.96)
+            .animation(.spring(response: 0.34, dampingFraction: 0.5), value: playing)
+            .overlay {
+                if pulse > 0 {
+                    MomentsRing(color: color, diameter: size).id(pulse)
+                }
+            }
+            .onChange(of: playing) { _, now in
+                guard now else { return }
+                pulse += 1
+                let mine = pulse
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    if pulse == mine { pulse = 0 }
+                }
+            }
+    }
+}
+
+// 上一首 / 下一首：图标朝切歌方向滑出再弹簧滑回 + 弹跳
+struct MomentsSkipButton: View {
+    var forward: Bool
+    var action: () -> Void
+    @State private var taps = 0
+    @State private var shift: CGFloat = 0
+    var body: some View {
+        Button {
+            taps += 1
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.5)) {
+                shift = forward ? 7 : -7
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.45)) { shift = 0 }
+            }
+            action()
+        } label: {
+            Image(systemName: forward ? "forward.fill" : "backward.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(.white)
+                .offset(x: shift)
+                .symbolEffect(.bounce, value: taps)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(SpringButton())
+    }
+}
+
+enum MomentsIconEffect { case bounce, spin, pulse }
+
+// 圆形图标按钮（搜索 / 曲库 / 设置 / 待放）：点按弹跳，齿轮和唱片旋转，
+// 搜索扩散一圈（搜索展开的 pulse），尺寸与原按钮一致
+struct MomentsIconButton: View {
+    var name: String
+    var effect: MomentsIconEffect = .bounce
+    var circled: Bool = true
+    var action: () -> Void
+    @State private var taps = 0
+    @State private var angle: Double = 0
+    var body: some View {
+        Button {
+            taps += 1
+            if effect == .spin {
+                withAnimation(.spring(response: 0.6, dampingFraction: 0.6)) { angle += 360 }
+            }
+            action()
+        } label: {
+            Image(systemName: name)
+                .font(.system(size: 17))
+                .foregroundStyle(.white)
+                .rotationEffect(.degrees(angle))
+                .symbolEffect(.bounce, value: taps)
+                .frame(width: circled ? 40 : 36, height: circled ? 40 : 36)
+                .background(.white.opacity(circled ? 0.16 : 0), in: Circle())
+                .overlay {
+                    if effect == .pulse, taps > 0 {
+                        MomentsRing(color: .white, diameter: 40).id(taps)
+                    }
+                }
+        }
+        .buttonStyle(SpringButton())
+    }
+}
+
+// 头像按钮：点按弹跳 + 扩散环
+struct MomentsAvatarButton: View {
+    var avatarURL: String
+    var action: () -> Void
+    @State private var taps = 0
+    var body: some View {
+        Button {
+            taps += 1
+            action()
+        } label: {
+            Group {
+                if let url = coverURL(avatarURL) {
+                    AsyncImage(url: url) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { Image(systemName: "person").font(.system(size: 17)).foregroundStyle(.white) }
+                    }
+                    .frame(width: 40, height: 40)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 1))
+                } else {
+                    Image(systemName: "person")
+                        .font(.system(size: 17))
+                        .foregroundStyle(.white)
+                        .symbolEffect(.bounce, value: taps)
+                        .frame(width: 40, height: 40)
+                        .background(.white.opacity(0.16), in: Circle())
+                }
+            }
+            .overlay {
+                if taps > 0 { MomentsRing(color: .white, diameter: 40).id(taps) }
+            }
+        }
+        .buttonStyle(SpringButton())
+    }
+}
+
+// Refresh 刷新旋转：加载中持续转，停下时减速落回正位；
+// trigger 变化时转一整圈（没有加载状态的刷新按钮用）
+struct MomentsRefreshIcon: View {
+    var spinning: Bool = false
+    var trigger: Int = 0
+    var size: CGFloat = 15
+    @State private var angle: Double = 0
+    var body: some View {
+        Image(systemName: "arrow.clockwise")
+            .font(.system(size: size, weight: .semibold))
+            .rotationEffect(.degrees(angle))
+            .onAppear { if spinning { startSpin() } }
+            .onChange(of: spinning) { _, now in
+                if now { startSpin() } else { stopSpin() }
+            }
+            .onChange(of: trigger) { _, _ in
+                withAnimation(.spring(response: 0.55, dampingFraction: 0.65)) { angle += 360 }
+            }
+    }
+    private func startSpin() {
+        withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) { angle += 360 }
+    }
+    private func stopSpin() {
+        withAnimation(.easeOut(duration: 0.4)) {
+            angle = (angle / 360).rounded(.up) * 360
+        }
+    }
+}
+
+// Switch 开关：滑块弹簧滑动带过冲、轨道变色、滑块里对勾/叉形变，
+// 可点按也可拖动滑块，尺寸与系统开关一致（51x31）
+struct MomentsSwitch: View {
+    @Binding var isOn: Bool
+    var label: String = ""
+    @State private var dragX: CGFloat? = nil
+    private var knobOffset: CGFloat { dragX ?? (isOn ? 10 : -10) }
+    var body: some View {
+        ZStack {
+            Capsule()
+                .fill(isOn ? Color.green : Color.gray.opacity(0.35))
+                .frame(width: 51, height: 31)
+            Circle()
+                .fill(.white)
+                .shadow(color: .black.opacity(0.22), radius: 2.5, y: 1)
+                .frame(width: 27, height: 27)
+                .overlay {
+                    Image(systemName: isOn ? "checkmark" : "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(isOn ? Color.green : Color.gray)
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: isOn)
+                }
+                .scaleEffect(dragX != nil ? 1.1 : 1)
+                .offset(x: knobOffset)
+        }
+        .frame(width: 51, height: 31)
+        .contentShape(Capsule())
+        .animation(.spring(response: 0.35, dampingFraction: 0.5), value: knobOffset)
+        .animation(.easeInOut(duration: 0.22), value: isOn)
+        .highPriorityGesture(DragGesture(minimumDistance: 0)
+            .onChanged { v in
+                if abs(v.translation.width) > 4 {
+                    dragX = min(10, max(-10, (isOn ? 10 : -10) + v.translation.width))
+                }
+            }
+            .onEnded { v in
+                let wasDrag = abs(v.translation.width) > 4
+                let target = wasDrag ? knobOffset > 0 : !isOn
+                dragX = nil
+                if target != isOn {
+                    Haptics.tap()
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.5)) { isOn = target }
+                }
+            })
+        .accessibilityRepresentation {
+            Toggle(label.isEmpty ? "开关" : label, isOn: $isOn).labelsHidden()
+        }
+    }
+}
+
+// 带标题的开关行（替换 Form 里的 Toggle，行高与原来一致）
+struct MomentsToggleRow: View {
+    var title: String
+    @Binding var isOn: Bool
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            MomentsSwitch(isOn: $isOn, label: title)
+        }
+    }
+}
+
+struct MomentsSegmentOption<Value: Hashable>: Identifiable {
+    var value: Value
+    var title: String
+    var id: Value { value }
+}
+
+// Segmented 分段滑动：选中胶囊用 matchedGeometry 在分段间弹簧滑动，
+// 文字粗细/颜色跟着过渡，尺寸与系统分段控件一致
+struct MomentsSegmented<Value: Hashable>: View {
+    var options: [MomentsSegmentOption<Value>]
+    @Binding var selection: Value
+    var dark: Bool = false
+    @Namespace private var ns
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { opt in
+                let on = selection == opt.value
+                Button {
+                    if selection != opt.value {
+                        Haptics.tap()
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
+                            selection = opt.value
+                        }
+                    }
+                } label: {
+                    Text(opt.title)
+                        .font(.system(size: 13, weight: on ? .semibold : .regular))
+                        .foregroundStyle(textColor(on: on))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(pillColor)
+                                    .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
+                                    .matchedGeometryEffect(id: "pill", in: ns)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(MomentsPressStyle(scale: 0.96))
+            }
+        }
+        .padding(2)
+        .background(trackColor, in: RoundedRectangle(cornerRadius: 9))
+        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: selection)
+    }
+    private var trackColor: Color {
+        dark ? Color.white.opacity(0.12) : Color.primary.opacity(0.08)
+    }
+    private var pillColor: Color {
+        dark ? Color.white.opacity(0.92) : Color.white
+    }
+    private func textColor(on: Bool) -> Color {
+        if dark { return on ? .black : .gray }
+        return on ? .primary : .secondary
+    }
+}
+
+// Slider 滑杆：拖动时滑块放大、轨道变粗、上方冒出数值气泡，
+// 每跨过 10% 一格轻震一下（步进刻度感），松手弹簧落回
+struct MomentsSlider: View {
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var format: (Double) -> String
+    @State private var dragging = false
+    @State private var lastTick = -1
+    private var frac: Double {
+        let span = max(0.0001, range.upperBound - range.lowerBound)
+        return min(1, max(0, (value - range.lowerBound) / span))
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let x = 14 + CGFloat(frac) * max(0, w - 28)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.gray.opacity(0.3))
+                    .frame(width: w, height: dragging ? 7 : 5)
+                    .position(x: w / 2, y: 34)
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: x, height: dragging ? 7 : 5)
+                    .position(x: x / 2, y: 34)
+                Circle()
+                    .fill(.white)
+                    .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                    .overlay(Circle().stroke(Color.black.opacity(0.06)))
+                    .frame(width: 28, height: 28)
+                    .scaleEffect(dragging ? 1.28 : 1)
+                    .position(x: x, y: 34)
+                if dragging {
+                    Text(format(value))
+                        .font(.caption2.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .position(x: min(max(30, x), max(30, w - 30)), y: 11)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                }
+            }
+            .frame(width: w, height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    if !dragging {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.55)) { dragging = true }
+                        lastTick = Int(frac * 10)
+                        Haptics.tap()
+                    }
+                    let nf = min(1, max(0, Double((v.location.x - 14) / max(1, w - 28))))
+                    value = range.lowerBound + nf * (range.upperBound - range.lowerBound)
+                    let tick = Int(nf * 10)
+                    if tick != lastTick {
+                        lastTick = tick
+                        Haptics.tap()
+                    }
+                }
+                .onEnded { _ in
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { dragging = false }
+                    lastTick = -1
+                    Haptics.tap()
+                })
+            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: dragging)
+        }
+        .frame(height: 50)
+        .accessibilityRepresentation { Slider(value: $value, in: range) }
+    }
+}
+
+// 曲库入口卡片（我的歌单 / 我的收藏）：按压回弹 + 图标弹跳
+struct MomentsCardButton: View {
+    var title: String
+    var icon: String
+    var iconColor: Color = .primary
+    var action: () -> Void
+    @State private var taps = 0
+    var body: some View {
+        Button {
+            taps += 1
+            Haptics.tap()
+            action()
+        } label: {
+            HStack {
+                Image(systemName: icon)
+                    .foregroundStyle(iconColor)
+                    .symbolEffect(.bounce, value: taps)
+                Text(title).bold()
+            }
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(MomentsPressStyle(scale: 0.96))
+    }
+}
+
+// 列表项错峰入场（热搜词条）：依次上浮淡入
+struct MomentsChipAppear<Content: View>: View {
+    var index: Int
+    @ViewBuilder var content: () -> Content
+    @State private var shown = false
+    var body: some View {
+        content()
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown ? 0 : 12)
+            .onAppear {
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.7)
+                    .delay(Double(min(index, 14)) * 0.035)) { shown = true }
+            }
+    }
+}
+
+
 struct MeshBG: View {
     var colors:[String]
     @State private var phase=false
@@ -3111,6 +3598,7 @@ struct WaveProgress: View {
     var playing: Bool
     var onScrub: (Double, Bool) -> Void
     @State private var dragging = false
+    @State private var lastTick = -1
     private var heights: [CGFloat] {
         var seed: UInt64 = 1469598103934665603
         for b in seedText.utf8 {
@@ -3161,15 +3649,23 @@ struct WaveProgress: View {
                 }
             }
             .animation(.easeOut(duration: 0.35), value: playing)
+            .animation(.spring(response: 0.3, dampingFraction: 0.55), value: dragging)
             .frame(width: w, height: geo.size.height, alignment: .center)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
                     dragging = true
-                    onScrub(min(1, max(0, Double(v.location.x / max(1, w)))), false)
+                    let frac = min(1, max(0, Double(v.location.x / max(1, w))))
+                    let tick = Int(frac * 20)
+                    if tick != lastTick {
+                        if lastTick >= 0 { Haptics.tap() }
+                        lastTick = tick
+                    }
+                    onScrub(frac, false)
                 }
                 .onEnded { v in
                     dragging = false
+                    lastTick = -1
                     Haptics.tap()
                     onScrub(min(1, max(0, Double(v.location.x / max(1, w)))), true)
                 })
@@ -3396,7 +3892,7 @@ struct ContentView: View {
                             .lineLimit(1).minimumScaleFactor(0.75).frame(height:32)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MomentsPressStyle(scale: 0.97))
                     .accessibilityLabel(lyricZoom ? "恢复黑胶大小" : "歌词放大")
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1).minimumScaleFactor(0.8).frame(height:20)
@@ -3410,44 +3906,59 @@ struct ContentView: View {
                                 .background(.black.opacity(0.45),in:RoundedRectangle(cornerRadius:12))
                                 .padding(.horizontal,24).padding(.bottom,4)
                                 .allowsHitTesting(false)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
+                    .animation(.spring(response: 0.4, dampingFraction: 0.75), value: p.msg)
                 VStack(spacing:8){
                     ProgressSection(p: p, clock: p.clock)
                     HStack{
                         Button{ p.cycleRepeat() }label:{
                             HStack(spacing:4){
                                 Image(systemName: p.repeatMode == 1 ? "repeat.1" : "repeat").font(.system(size:16))
+                                    .contentTransition(.symbolEffect(.replace))
+                                    .symbolEffect(.bounce, value: p.repeatMode)
                                 Text(p.repeatMode == 0 ? "顺序" : (p.repeatMode == 1 ? "单曲循环" : "列表循环")).font(.caption)
+                                    .contentTransition(.opacity)
                             }.frame(width:104,height:32,alignment:.leading).foregroundStyle(p.repeatMode == 0 ? .white.opacity(0.55) : .green)
+                            .animation(.spring(response: 0.35, dampingFraction: 0.6), value: p.repeatMode)
                         }.buttonStyle(SpringButton())
                         Spacer()
                         Button{ p.toggleShuffle() }label:{
                             HStack(spacing:4){
                                 Image(systemName:"shuffle").font(.system(size:16))
+                                    .symbolEffect(.bounce, value: p.shuffle)
                                 Text("随机").font(.caption)
                             }.frame(width:72,height:32,alignment:.trailing).foregroundStyle(p.shuffle ? .green : .white.opacity(0.55))
+                            .animation(.spring(response: 0.35, dampingFraction: 0.6), value: p.shuffle)
                         }.buttonStyle(SpringButton())
                     }
                 }.padding(.horizontal,24)
                 HStack{
-                    Button{if let cur2 = p.song{ p.toggleFav(cur2) }}label:{Image(systemName:(p.song.map{ p.favorites.contains($0.id) } ?? false) ? "heart.fill":"heart").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}
-                        .buttonStyle(SpringButton())
+                    Button { if let cur2 = p.song { p.toggleFav(cur2) } } label: {
+                        MomentsHeartIcon(active: p.song.map { p.favorites.contains($0.id) } ?? false,
+                                         size: 17, inactiveColor: .white)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(SpringButton())
                     Spacer()
-                    HStack(spacing:28){
-                        Button{p.prev()}label:{Image(systemName:"backward.fill").font(.system(size:26)).frame(width:44,height:44).foregroundStyle(.white)}.buttonStyle(SpringButton())
-                        Button{p.toggle()}label:{Image(systemName:p.playing ? "pause.circle.fill":"play.circle.fill").font(.system(size:64)).foregroundStyle(.white)}.buttonStyle(SpringButton())
-                        Button{p.next()}label:{Image(systemName:"forward.fill").font(.system(size:26)).frame(width:44,height:44).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                    HStack(spacing: 28) {
+                        MomentsSkipButton(forward: false) { p.prev() }
+                        Button { p.toggle() } label: {
+                            MomentsPlayPauseIcon(playing: p.playing, size: 64, color: .white)
+                        }
+                        .buttonStyle(SpringButton())
+                        MomentsSkipButton(forward: true) { p.next() }
                     }
                     Spacer()
-                    Button{sheet = .queue}label:{Image(systemName:"list.bullet").font(.system(size:17)).frame(width:36,height:36).foregroundStyle(.white)}.buttonStyle(SpringButton())
+                    MomentsIconButton(name: "list.bullet", circled: false) { sheet = .queue }
                 }.padding(.horizontal,24).padding(.bottom,10)
             }
-            VStack(spacing:10){
-                avatarBtn{sheet = .account}
-                iconBtn("magnifyingglass"){sheet = .search}
-                iconBtn("opticaldisc"){sheet = .library}
-                iconBtn("gearshape"){sheet = .settings}
+            VStack(spacing: 10) {
+                MomentsAvatarButton(avatarURL: avatarURL) { sheet = .account }
+                MomentsIconButton(name: "magnifyingglass", effect: .pulse) { sheet = .search }
+                MomentsIconButton(name: "opticaldisc", effect: .spin) { sheet = .library }
+                MomentsIconButton(name: "gearshape", effect: .spin) { sheet = .settings }
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topTrailing)
             .padding(.trailing,16).padding(.top,6)
         }
@@ -3477,25 +3988,6 @@ struct ContentView: View {
         }
     }
     func fmt(_ t:Double)->String{ String(format:"%d:%02d",Int(t)/60,Int(t)%60) }
-    func avatarBtn(action:@escaping ()->Void)->some View{
-        Button(action:action){
-            if let url = coverURL(avatarURL) {
-                AsyncImage(url:url){ phase in
-                    if let image = phase.image { image.resizable().scaledToFill() }
-                    else { Image(systemName:"person").font(.system(size:17)).foregroundStyle(.white) }
-                }.frame(width:40,height:40).clipShape(Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.5),lineWidth:1))
-            } else {
-                Image(systemName:"person").font(.system(size:17)).foregroundStyle(.white)
-                    .frame(width:40,height:40).background(.white.opacity(0.16),in:Circle())
-            }
-        }.buttonStyle(SpringButton())
-    }
-    func iconBtn(_ name:String,action:@escaping ()->Void)->some View{
-        Button(action:action){ Image(systemName:name).font(.system(size:17)).foregroundStyle(.white)
-            .frame(width:40,height:40).background(.white.opacity(0.16),in:Circle()) }
-        .buttonStyle(SpringButton())
-    }
 }
 
 struct LyricWord { var start: Double; var end: Double; var text: String }
@@ -4292,7 +4784,7 @@ struct LyricsView: View {
                                     .padding(.vertical, 2)
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(MomentsPressStyle(scale: 0.995))
                                 .id(line.id)
                             }
                         }
@@ -4351,15 +4843,17 @@ struct SongRow: View {
                     Haptics.tap()
                     if isCurrent { p.toggle() } else { action() }
                 } label: {
-                    Image(systemName: isCurrent && p.playing ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(isCurrent ? Color.green : Color.primary)
+                    MomentsPlayPauseIcon(playing: isCurrent && p.playing, size: 30,
+                                         color: isCurrent ? Color.green : Color.primary)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(MomentsPressStyle(scale: 0.86))
             }
             VStack(alignment:.leading){ Text(song.title).font(.headline); Text("\(song.artist) · \(song.platform)").font(.caption).foregroundStyle(.secondary) }
             Spacer()
-            Button{ Haptics.tap(); p.toggleFav(song) }label:{Image(systemName:p.favorites.contains(song.id) ? "heart.fill":"heart")}.buttonStyle(.borderless)
+            Button { Haptics.tap(); p.toggleFav(song) } label: {
+                MomentsHeartIcon(active: p.favorites.contains(song.id), size: 17, inactiveColor: .primary)
+            }
+            .buttonStyle(MomentsPressStyle(scale: 0.82))
         }.contentShape(Rectangle()).onTapGesture{action()}
     }
 }
@@ -4370,12 +4864,15 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack{
             VStack{
-                HStack(spacing:14){
-                    Button{ Haptics.tap(); sheet = .playlists }label:{card("我的歌单","music.note.list")}
-                    Button{ Haptics.tap(); sheet = .favorites }label:{card("我的收藏","heart.fill")}
+                HStack(spacing: 14) {
+                    MomentsCardButton(title: "我的歌单", icon: "music.note.list") { sheet = .playlists }
+                    MomentsCardButton(title: "我的收藏", icon: "heart.fill", iconColor: .pink) { sheet = .favorites }
                 }.padding(.horizontal)
-                Picker("",selection:$tab){ Text("专辑墙").tag(0); Text("歌手").tag(1); Text("曲目").tag(2) }
-                    .pickerStyle(.segmented).padding(.horizontal)
+                MomentsSegmented(options: [MomentsSegmentOption(value: 0, title: "专辑墙"),
+                                           MomentsSegmentOption(value: 1, title: "歌手"),
+                                           MomentsSegmentOption(value: 2, title: "曲目")],
+                                 selection: $tab)
+                    .padding(.horizontal)
                 if tab==0{
                     ScrollView{ LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:16){
                         ForEach(p.queue){ s in
@@ -4393,11 +4890,11 @@ struct LibraryView: View {
                                     Haptics.tap()
                                     if p.song?.id == s.id { p.toggle() } else { p.playSong(s) }
                                 } label: {
-                                    Image(systemName: p.song?.id == s.id && p.playing ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.system(size: 34)).foregroundStyle(.white)
+                                    MomentsPlayPauseIcon(playing: p.song?.id == s.id && p.playing,
+                                                         size: 34, color: .white)
                                         .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
                                 }
-                                .buttonStyle(.plain).padding(8)
+                                .buttonStyle(MomentsPressStyle(scale: 0.86)).padding(8)
                             }
                                 Text(s.album).font(.headline); Text(s.artist).font(.caption).foregroundStyle(.secondary)
                             }.onTapGesture{ Haptics.tap(); p.playSong(s) }
@@ -4412,10 +4909,6 @@ struct LibraryView: View {
             }.navigationTitle("曲库")
             .overlay{ if p.queue.isEmpty{ Text("还没有歌曲，去「我的歌单」或搜索添加").foregroundStyle(.secondary).padding() } }
         }
-    }
-    func card(_ t:String,_ icon:String)->some View{
-        HStack{ Image(systemName:icon); Text(t).bold() }.frame(maxWidth:.infinity).padding()
-            .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18))
     }
 }
 
@@ -4439,9 +4932,11 @@ struct QueueView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button{ Haptics.tap(); p.toggleQueueMode() }label:{
+                    Button { Haptics.tap(); p.toggleQueueMode() } label: {
                         Image(systemName: p.shuffle ? "shuffle" : (p.repeatMode == 1 ? "repeat.1" : "repeat"))
                             .foregroundStyle(p.shuffle || p.repeatMode != 0 ? Color.green : Color.secondary)
+                            .contentTransition(.symbolEffect(.replace))
+                            .symbolEffect(.bounce, value: p.repeatMode + (p.shuffle ? 10 : 0))
                     }
                     .accessibilityLabel(p.shuffle ? "随机播放，点按切循环" : "循环播放，点按切随机")
                 }
@@ -5089,6 +5584,7 @@ struct AccountView: View {
                             } label: {
                                 VStack(spacing: 6) {
                                     Image(systemName: icon(pf.name).0).font(.system(size: 24))
+                                        .symbolEffect(.bounce, value: on)
                                     Text(pf.name).font(.system(size: 14, weight: .semibold))
                                     Text(isLoggedIn(pf) ? "已登录" : "未登录").font(.caption2)
                                         .foregroundStyle(isLoggedIn(pf) ? .green : .gray)
@@ -5097,12 +5593,17 @@ struct AccountView: View {
                                 .foregroundStyle(on ? icon(pf.name).1 : .gray)
                                 .background(on ? icon(pf.name).1.opacity(0.16) : Color.white.opacity(0.05),
                                             in: RoundedRectangle(cornerRadius: 16))
+                                .overlay(RoundedRectangle(cornerRadius: 16)
+                                    .stroke(on ? icon(pf.name).1.opacity(0.55) : Color.clear, lineWidth: 1.5))
+                                .scaleEffect(on ? 1.03 : 1)
                             }.buttonStyle(SpringButton())
                         }
                     }.padding(.horizontal, 20)
-                    Picker("", selection: $mode) {
-                        Text("扫码").tag(0); Text("短信验证码").tag(1)
-                    }.pickerStyle(.segmented).padding(.horizontal, 20)
+                    .animation(.spring(response: 0.38, dampingFraction: 0.65), value: selected)
+                    MomentsSegmented(options: [MomentsSegmentOption(value: 0, title: "扫码"),
+                                               MomentsSegmentOption(value: 1, title: "短信验证码")],
+                                     selection: $mode, dark: true)
+                        .padding(.horizontal, 20)
                     .onChange(of: mode) { _, m in
                         if m == 0 { qr.start(platform) } else { qr.stop() }
                     }
@@ -5118,9 +5619,11 @@ struct AccountView: View {
                             if let img = qr.qrImage {
                                 Image(uiImage: img).resizable().interpolation(.none)
                                     .frame(width: 224, height: 224)
+                                    .transition(.scale(scale: 0.92).combined(with: .opacity))
                             } else {
                                 VStack(spacing: 10) {
                                     Image(systemName: "qrcode").font(.system(size: 54)).foregroundStyle(.gray)
+                                        .symbolEffect(.pulse, isActive: true)
                                     Text("二维码加载中…").foregroundStyle(.gray)
                                 }
                             }
@@ -5133,7 +5636,15 @@ struct AccountView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22).padding(.vertical, 10)
                             .background(Color.white.opacity(0.12), in: Capsule())
-                        Button("刷新二维码") { Haptics.tap(); qr.start(platform) }.foregroundStyle(.red)
+                            .buttonStyle(MomentsPressStyle())
+                        Button { Haptics.tap(); qr.start(platform) } label: {
+                            HStack(spacing: 5) {
+                                MomentsRefreshIcon(spinning: qr.qrImage == nil && !qr.done, size: 13)
+                                Text("刷新二维码")
+                            }
+                        }
+                        .foregroundStyle(.red)
+                        .buttonStyle(MomentsPressStyle())
                     } else {
                         VStack(spacing: 14) {
                             TextField("手机号", text: $phone).keyboardType(.phonePad)
@@ -5146,7 +5657,7 @@ struct AccountView: View {
                                 Button("发送验证码") {
                                     Haptics.tap()
                                     Task { smsMsg = await qr.sendSMS(phone: phone) }
-                                }.foregroundStyle(.red)
+                                }.foregroundStyle(.red).buttonStyle(MomentsPressStyle())
                             }
                             Button("登录") {
                                 Haptics.tap()
@@ -5154,16 +5665,18 @@ struct AccountView: View {
                                     smsMsg = await qr.loginSMS(phone: phone, code: code)
                                     refresh += 1
                                 }
-                            }.bold().foregroundStyle(.white)
+                            }.bold().foregroundStyle(.white).buttonStyle(MomentsPressStyle())
                             if !smsMsg.isEmpty { Text(smsMsg).font(.caption).foregroundStyle(.gray) }
                         }.padding(.horizontal, 20)
                     }
                     Button("PC 网页登录（兜底）") { Haptics.tap(); webPlatform = platform }
-                        .foregroundStyle(.gray)
+                        .foregroundStyle(.gray).buttonStyle(MomentsPressStyle())
                     if isLoggedIn(platform) {
-                        Button("退出\(selected)登录") { Haptics.tap(); logout(platform) }.foregroundStyle(.red)
+                        Button("退出\(selected)登录") { Haptics.tap(); logout(platform) }
+                            .foregroundStyle(.red).buttonStyle(MomentsPressStyle())
                     }
-                    Button("取消") { Haptics.tap(); qr.stop(); dismiss() }.foregroundStyle(.gray)
+                    Button("取消") { Haptics.tap(); qr.stop(); dismiss() }
+                        .foregroundStyle(.gray).buttonStyle(MomentsPressStyle())
                         .padding(.bottom, 30)
                 }
             }
@@ -5222,6 +5735,7 @@ final class LoginModel: NSObject, ObservableObject, WKNavigationDelegate {
 }
 
 struct WebLoginView: View {
+    @State private var refreshSpin = 0
     @StateObject var model:LoginModel
     @Environment(\.dismiss) var dismiss
     init(platform:Platform){ _model=StateObject(wrappedValue:LoginModel(platform)) }
@@ -5231,13 +5745,28 @@ struct WebLoginView: View {
                 WebViewBox(model:model)
                 Text(model.msg).font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth:.infinity,alignment:.leading).padding(10)
-                HStack(spacing:14){
-                    Button("刷新"){ model.webView?.reload() }
-                    Button("检测登录状态"){ model.check() }.bold()
-                }.padding(.bottom,12)
+                HStack(spacing: 14) {
+                    Button {
+                        Haptics.tap()
+                        refreshSpin += 1
+                        model.webView?.reload()
+                    } label: {
+                        HStack(spacing: 5) {
+                            MomentsRefreshIcon(trigger: refreshSpin, size: 13)
+                            Text("刷新")
+                        }
+                    }
+                    .buttonStyle(MomentsPressStyle())
+                    Button("检测登录状态") { model.check() }.bold()
+                        .buttonStyle(MomentsPressStyle())
+                }.padding(.bottom, 12)
             }.navigationTitle("\(model.platform.name)登录")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar{ ToolbarItem(placement:.confirmationAction){ Button("完成"){ dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.buttonStyle(MomentsPressStyle())
+                }
+            }
         }
     }
 }
@@ -5271,8 +5800,10 @@ struct SearchView: View {
     var body: some View {
         NavigationStack{
             VStack{
-                Picker("",selection:$platform){ ForEach(["网易云","QQ音乐","酷狗","汽水"],id:\.self){Text($0).tag($0)} }
-                    .pickerStyle(.segmented).padding(.horizontal)
+                MomentsSegmented(options: ["网易云", "QQ音乐", "酷狗", "汽水"].map {
+                                     MomentsSegmentOption(value: $0, title: $0)
+                                 }, selection: $platform)
+                    .padding(.horizontal)
                 if !msg.isEmpty{ Text(msg).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
                 if searched {
                     List(results){ s in SongRow(song:s,p:p){ p.playSong(s) } }
@@ -5281,22 +5812,24 @@ struct SearchView: View {
                     ScrollView{
                         VStack(alignment:.leading,spacing:12){
                             HStack{
-                                Image(systemName:"flame.fill").foregroundStyle(.orange)
+                                Image(systemName: "flame.fill").foregroundStyle(.orange)
+                                    .symbolEffect(.bounce, value: hot.count)
                                 Text("热门搜索").font(.headline)
                                 Spacer()
-                                Button{ Haptics.tap(); Task{ await loadHot() } }label:{
-                                    if hotLoading{ ProgressView().controlSize(.small) }
-                                    else{ Image(systemName:"arrow.clockwise") }
+                                Button { Haptics.tap(); Task { await loadHot() } } label: {
+                                    MomentsRefreshIcon(spinning: hotLoading, size: 16)
                                 }
-                                .frame(width:36,height:36).contentShape(Rectangle())
+                                .frame(width: 36, height: 36).contentShape(Rectangle())
+                                .buttonStyle(MomentsPressStyle(scale: 0.85))
                                 .disabled(hotLoading)
                             }
                             if hot.isEmpty{
                                 Text(hotMsg.isEmpty ? "加载中…" : hotMsg).font(.caption).foregroundStyle(.secondary)
                             } else {
                                 LazyVGrid(columns:[GridItem(.adaptive(minimum:96),spacing:8)],alignment:.leading,spacing:8){
-                                    ForEach(Array(hot.enumerated()),id:\.offset){ i,word in
-                                        Button{
+                                    ForEach(Array(hot.enumerated()), id: \.offset) { i, word in
+                                        MomentsChipAppear(index: i) {
+                                        Button {
                                             Haptics.tap()
                                             q = word; platform = "网易云"
                                             Task{ await search() }
@@ -5306,8 +5839,9 @@ struct SearchView: View {
                                                 Text(word).font(.subheadline).lineLimit(1)
                                             }
                                             .padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:34,alignment:.leading)
-                                            .background(.secondary.opacity(0.12),in:Capsule())
-                                        }.buttonStyle(.plain)
+                                            .background(.secondary.opacity(0.12), in: Capsule())
+                                        }.buttonStyle(MomentsPressStyle(scale: 0.94))
+                                        }
                                     }
                                 }
                             }
@@ -5388,7 +5922,7 @@ struct SourceEditView: View {
                     TextField("名称", text: $name)
                     TextField("链接（.js 脚本地址）", text: $link).autocorrectionDisabled()
                         .textInputAutocapitalization(.never).keyboardType(.URL)
-                    Toggle("启用", isOn: $enabled)
+                    MomentsToggleRow(title: "启用", isOn: $enabled)
                     if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
                 }
                 Section {
@@ -5484,18 +6018,20 @@ struct SettingsView: View {
                             .buttonStyle(.borderless)
                             .font(.caption)
                             .disabled(latencyBusy.contains(s))
-                            Toggle("",isOn:Binding(get:{ parts.count<4 || parts[3] != "0" },
-                                set:{ on in
-                                    var np=parts; while np.count<4{ np.append("") }
-                                    np[3]=on ? "1" : "0"
-                                    if let i=p.sources.firstIndex(of:s){ p.sources[i]=np.joined(separator:"|") }
-                                    UserDefaults.standard.set(p.sources,forKey:"sources")
-                                })).labelsHidden()
+                            MomentsSwitch(isOn: Binding(
+                                get: { parts.count < 4 || parts[3] != "0" },
+                                set: { on in
+                                    var np = parts
+                                    while np.count < 4 { np.append("") }
+                                    np[3] = on ? "1" : "0"
+                                    if let i = p.sources.firstIndex(of: s) { p.sources[i] = np.joined(separator: "|") }
+                                    UserDefaults.standard.set(p.sources, forKey: "sources")
+                                }), label: "启用音源")
                         }.contentShape(Rectangle()).onTapGesture{ editing=EditSource(id:s,entry:s) }
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
                 }
                 Section("播放"){
-                    Toggle("允许和其他应用同时播放", isOn: $p.mixWithOthers)
+                    MomentsToggleRow(title: "允许和其他应用同时播放", isOn: $p.mixWithOthers)
                         .onChange(of: p.mixWithOthers) { _, _ in p.applyMixWithOthers() }
                     Text("开着时 C Music 和其他应用的声音一起播，互不打断；关掉时播放会暂停其他应用。切换立即生效。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -5518,7 +6054,7 @@ struct SettingsView: View {
                     .onChange(of: p.quality) { _, _ in p.applyQuality() }
                     Text("按所选音质解析播放链接，所选音质拿不到时自动降级到能播的音质。正在播的歌不打断，下一首起生效；缓存按音质分开存。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("音效", isOn: $p.eqEnabled)
+                    MomentsToggleRow(title: "音效", isOn: $p.eqEnabled)
                         .onChange(of: p.eqEnabled) { _, _ in p.applyEQSettings() }
                     Picker("音效预设", selection: $p.eqPreset) {
                         ForEach(Player.eqPresets, id: \.id) { preset in
@@ -5530,11 +6066,11 @@ struct SettingsView: View {
                     .disabled(!p.eqEnabled)
                     Text("均衡器预设（原声/流行/摇滚/爵士/古典/低音增强/人声/电子），切换立即生效，正在播的歌不用重播。原声为平直不调整；增强档位会自动略降整体音量防破音。关掉音效就是原声。全景环绕/HIFI现场/演唱会现场是在均衡基础上加立体声展宽和模拟混响的声场效果，不是真环绕声道，戴耳机听更明显。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("桌面歌词", isOn: $p.desktopLyrics)
+                    MomentsToggleRow(title: "桌面歌词", isOn: $p.desktopLyrics)
                         .onChange(of: p.desktopLyrics) { _, _ in p.applyDesktopLyrics() }
                     Text("主屏幕/锁屏小组件显示当前歌词。长按桌面空白处添加 C Music 小组件。系统限制小组件刷新次数，已按歌词时间预排逐句更新，切歌/暂停立即刷新；关掉后小组件不再更新歌词。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("悬浮歌词（灵动岛/锁屏）", isOn: $p.floatingLyrics)
+                    MomentsToggleRow(title: "悬浮歌词（灵动岛/锁屏）", isOn: $p.floatingLyrics)
                         .onChange(of: p.floatingLyrics) { _, _ in p.applyFloatingLyrics() }
                     Picker("定时关闭", selection: $p.sleepMinutes) {
                         Text("关闭").tag(0)
@@ -5565,8 +6101,20 @@ struct SettingsView: View {
                                     .overlay(Circle().stroke(
                                         Color.primary.opacity(p.lyricColorHex == preset.hex ? 0.9 : 0.15),
                                         lineWidth: p.lyricColorHex == preset.hex ? 3 : 1))
+                                    .overlay {
+                                        if p.lyricColorHex == preset.hex {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 13, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+                                                .transition(.scale(scale: 0.4).combined(with: .opacity))
+                                        }
+                                    }
+                                    .scaleEffect(p.lyricColorHex == preset.hex ? 1.14 : 1)
+                                    .animation(.spring(response: 0.32, dampingFraction: 0.45),
+                                               value: p.lyricColorHex == preset.hex)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(MomentsPressStyle(scale: 0.85))
                             .accessibilityLabel(preset.name)
                         }
                     }
@@ -5581,7 +6129,7 @@ struct SettingsView: View {
                         .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
                     Text("播放页当前句按唱到的进度染色：唱过的字变色，没唱到的保持白色。有逐字歌词的歌按字走，没有的按句内时间走。颜色选择会保存。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("歌词自动校准", isOn: $p.autoCalibEnabled)
+                    MomentsToggleRow(title: "歌词自动校准", isOn: $p.autoCalibEnabled)
                         .onChange(of: p.autoCalibEnabled) { _, _ in p.applyAutoCalib() }
                     HStack {
                         Text("当前歌曲")
@@ -5634,28 +6182,34 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity)
                         HStack {
                             Text("模糊").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }), in: 0...60)
+                            MomentsSlider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }),
+                                          range: 0...60, format: { "\(Int($0))" })
                             Text("\(Int(p.bgBlur))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("亮度").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgBrightness }, set: { p.setBgBrightness($0) }), in: -1...1)
+                            MomentsSlider(value: Binding(get: { p.bgBrightness }, set: { p.setBgBrightness($0) }),
+                                          range: -1...1,
+                                          format: { $0 >= 0 ? "+\(Int($0 * 100))" : "\(Int($0 * 100))" })
                             Text(p.bgBrightness >= 0 ? "+\(Int(p.bgBrightness * 100))" : "\(Int(p.bgBrightness * 100))")
                                 .frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("缩放").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }), in: 0.5...4)
+                            MomentsSlider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }),
+                                          range: 0.5...4, format: { String(format: "%.2fx", $0) })
                             Text(String(format: "%.2fx", p.bgScale)).frame(width: 44).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("左右位置").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }), in: -400...400)
+                            MomentsSlider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }),
+                                          range: -400...400, format: { "\(Int($0))" })
                             Text("\(Int(p.bgOffsetX))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         HStack {
                             Text("上下位置").frame(width: 64, alignment: .leading)
-                            Slider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }), in: -600...600)
+                            MomentsSlider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }),
+                                          range: -600...600, format: { "\(Int($0))" })
                             Text("\(Int(p.bgOffsetY))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         Button("重置调节") {
@@ -5679,7 +6233,7 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
-                    Toggle("缓存播放过的歌曲", isOn: $cache.enabled)
+                    MomentsToggleRow(title: "缓存播放过的歌曲", isOn: $cache.enabled)
                         .onChange(of: cache.enabled) { _, _ in cache.applyEnabled() }
                     Picker("缓存上限", selection: $cache.limitMB) {
                         ForEach(SongCache.limitOptions, id: \.self) { mb in
@@ -6638,15 +7192,23 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                                     }
                                 }
                             } label: {
-                                Image(systemName: "play.circle.fill").font(.system(size: 30))
+                                MomentsPlayPauseIcon(playing: false, size: 30, color: .accentColor)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(MomentsPressStyle(scale: 0.86))
                             }
                         }
                     }
                 }
             }.navigationTitle("我的歌单")
-            .toolbar { Button("刷新") { Haptics.tap(); Task { await load() } } }
+            .toolbar {
+                Button { Haptics.tap(); Task { await load() } } label: {
+                    HStack(spacing: 5) {
+                        MomentsRefreshIcon(spinning: loading, size: 13)
+                        Text("刷新")
+                    }
+                }
+                .buttonStyle(MomentsPressStyle())
+            }
             .task { await load() }
         }
     }
