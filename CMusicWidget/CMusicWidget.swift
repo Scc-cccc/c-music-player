@@ -40,6 +40,7 @@ struct StateIcon: View {
         Image(systemName: playing ? "waveform" : "pause.fill")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(.white)
+            .contentTransition(.symbolEffect(.replace))
     }
 }
 
@@ -75,6 +76,7 @@ struct ControlsView: View {
             Button(intent: CMusicPlayPauseIntent()) {
                 Image(systemName: state.playing ? "pause.circle.fill" : "play.circle.fill")
                     .font(.system(size: big)).foregroundStyle(.white)
+                    .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
             Button(intent: CMusicNextIntent()) {
