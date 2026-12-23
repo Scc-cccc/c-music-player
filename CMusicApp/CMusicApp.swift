@@ -999,8 +999,7 @@ struct CalibSegMeasure {
     // 多余活动 id（防每句歌词同步都重复发结束）
     private var leftoverActivityIds: Set<String> = []
     private var endingActivityIds: Set<String> = []
-    // 灵动岛心跳：播放中每 30 秒同步一次刷新 staleDate。App 被杀后
-    // 没人再刷新，75 秒后活动变 stale，岛上信息自动清空，不残留
+    // 灵动岛心跳：播放中每 30 秒同步一次刷新 staleDate（15 分钟）
     private var lastActivityHeartbeatAt = Date.distantPast
     private var rateObs: NSKeyValueObservation?
     private var statusObs: NSKeyValueObservation?
@@ -1735,6 +1734,11 @@ struct CalibSegMeasure {
         // 这只是多一层；真正的兜底是 staleDate + 启动清残留）
         nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.endLiveActivity() }
+        }
+        // 回前台校验并刷新灵动岛：后台期间心跳可能被挂起，活动可能
+        // 已 stale 或被系统结束，syncLiveActivity 会领养/重建
+        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if self?.song != nil { self?.syncLiveActivity() } }
         }
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
@@ -2726,8 +2730,7 @@ struct CalibSegMeasure {
                 // seek 在飞时 playhead 可能已报目标值：岛歌词和自动切歌
                 // 都等落稳，不抢跑（落稳回调会 syncLiveActivity）
                 if !s.seekInFlight, s.currentLyric != s.lastSentLyric { s.syncLiveActivity() }
-                // 灵动岛心跳：30 秒同步一次刷新 staleDate。App 被杀后
-                // 没人刷新，75 秒后岛上信息自动清空，不残留旧歌
+                // 灵动岛心跳：30 秒同步一次刷新 staleDate（15 分钟）
                 if !s.seekInFlight, Date().timeIntervalSince(s.lastActivityHeartbeatAt) >= 30 {
                     s.lastActivityHeartbeatAt = Date()
                     s.syncLiveActivity()
@@ -2878,11 +2881,11 @@ struct CalibSegMeasure {
             let remain = max(0, duration - now)
             if remain > 0 { end = Date().addingTimeInterval(remain) }
         }
-        // staleDate 不能是 nil：App 被杀（划掉后台）后没人结束活动，
-        // nil 时残留能挂几个小时。播放中 75 秒后变 stale（心跳 30 秒
-        // 刷新，正常播放不会误 stale），暂停 15 分钟；变 stale 后
-        // 小组件把岛上信息清空（见 CMusicWidget 的 isStale 处理）
-        let stale = Date().addingTimeInterval(playing ? 75 : 900)
+        // staleDate 不能是 nil。播放中原来 75 秒：锁屏/后台时主线程
+        // 定时器被系统挂起、逐句歌词更新又吃掉系统更新预算，心跳
+        // 刷新送不到，75 秒一过岛和锁屏就变空白空壳。改 15 分钟，
+        // 心跳/切歌/回前台都会续期；被杀残留靠启动清活动兜底
+        let stale = Date().addingTimeInterval(900)
         // 悬浮歌词关掉时灵动岛/锁屏不发歌词（只留歌名歌手和控制按钮）；
         // lastSentLyric 仍记真实当前句，免得定时器每换一句就白同步一次
         let rawLyric = lyricOverride ?? currentLyric
