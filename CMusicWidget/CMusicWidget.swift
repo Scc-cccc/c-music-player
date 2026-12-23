@@ -117,18 +117,15 @@ struct LockScreenView: View {
 struct CMusicLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: CMusicActivityAttributes.self) { context in
-            // stale = App 已被杀或长时间没同步：信息清空，不残留旧歌
-            if context.isStale {
-                EmptyView()
-            } else {
-                LockScreenView(state: context.state)
-            }
+            // stale（后台定时器被系统挂起/更新被节流）也显示最后状态，
+            // 不许清空成空白空壳；残留靠 App 启动清活动兜底
+            LockScreenView(state: context.state)
         } dynamicIsland: { context in
             DynamicIsland {
                 // 展开态封面不放 leading 侧翼：那块会被灵动岛摄像头/边缘遮挡裁切。
                 // 封面进底部全宽区，和歌名歌手歌词一排，完整显示
                 DynamicIslandExpandedRegion(.leading) {
-                    if !context.isStale {
+                    if true {
                         Image(systemName: "music.note")
                         .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.85))
@@ -136,13 +133,13 @@ struct CMusicLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if !context.isStale {
+                    if true {
                         StateIcon(playing: context.state.playing)
                             .padding(.trailing, 6)
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if !context.isStale {
+                    if true {
                         VStack(spacing: 8) {
                         HStack(spacing: 12) {
                             CoverView(state: context.state, size: 52)
@@ -166,17 +163,17 @@ struct CMusicLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                if !context.isStale {
+                if true {
                     // 紧凑态封面缩小一点并留边距，不贴摄像头/岛边缘被裁
                     CoverView(state: context.state, size: 20)
                         .padding(.leading, 2)
                 }
             } compactTrailing: {
-                if !context.isStale {
+                if true {
                     StateIcon(playing: context.state.playing)
                 }
             } minimal: {
-                if !context.isStale {
+                if true {
                     Image(systemName: context.state.playing ? "music.note" : "pause.fill")
                         .foregroundStyle(widgetHex(context.state.colors.first ?? "7C3AED"))
                 }
