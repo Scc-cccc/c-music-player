@@ -12,9 +12,19 @@ func widgetHex(_ s: String) -> Color {
 struct CoverView: View {
     var state: CMusicActivityAttributes.ContentState
     var size: CGFloat
+    // App Group 高清封面（锁屏大图）；coverId 对不上不读，防串上一首
+    var fileImage: UIImage? {
+        guard !state.coverId.isEmpty,
+              UserDefaults(suiteName: "group.com.az.cmusic.player")?.string(forKey: "coverSongId") == state.coverId,
+              let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
+              let data = try? Data(contentsOf: dir.appendingPathComponent("cover.jpg")) else { return nil }
+        return UIImage(data: data)
+    }
     var body: some View {
         Group {
-            if let data = state.coverData, let ui = UIImage(data: data) {
+            if size >= 80, let ui = fileImage {
+                Image(uiImage: ui).resizable().scaledToFill()
+            } else if let data = state.coverData, let ui = UIImage(data: data) {
                 Image(uiImage: ui).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22)
@@ -90,21 +100,25 @@ struct ControlsView: View {
 struct LockScreenView: View {
     var state: CMusicActivityAttributes.ContentState
     var body: some View {
+        // 大封面为主：左侧 112 大图，右侧歌名/歌手/歌词，下方进度+控制
         VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                CoverView(state: state, size: 52)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.title).font(.headline).lineLimit(1)
+            HStack(spacing: 14) {
+                CoverView(state: state, size: 112)
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(state.title).font(.title3.bold()).lineLimit(2)
                     Text(state.album.isEmpty ? state.artist : "\(state.artist) · \(state.album)")
                         .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     if !state.lyric.isEmpty {
-                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
                             .contentTransition(.opacity)
                             .animation(.easeInOut(duration: 0.25), value: state.lyric)
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
+            .frame(height: 112)
             ProgressLine(state: state)
             ControlsView(state: state, big: 34)
         }

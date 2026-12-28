@@ -858,6 +858,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
     private var colorCache: [String: [String]] = [:]
     @Published var coverThumb: Data? = nil
     private var thumbCache: [String: Data] = [:]
+    // App Group 高清封面文件当前对应的歌曲 id（锁屏大封面）
+    private var coverFileId = ""
     private var lastSentLyric = "\u{1}"
     private var lyricCache: [String: [LyricLine]] = [:]
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
@@ -3008,10 +3010,11 @@ final class BackgroundTaskBox: @unchecked Sendable {
     }
     func refreshCoverColors() {
         coverThumb = nil
-        guard let cur = song, let url = coverURL(cur.img) else { coverColors = []; return }
+        guard let cur = song, let url = coverURL(cur.img) else { coverColors = []; coverFileId = ""; return }
         if let cached = colorCache[cur.id] { coverColors = cached }
         if let thumb = thumbCache[cur.id] { coverThumb = thumb }
-        if colorCache[cur.id] != nil, thumbCache[cur.id] != nil { syncLiveActivity(); return }
+        // 高清封面文件不是这首时也要下载重写，哪怕颜色/缩略图已有缓存
+        if colorCache[cur.id] != nil, thumbCache[cur.id] != nil, coverFileId == cur.id { syncLiveActivity(); return }
         if colorCache[cur.id] == nil { coverColors = [] }
         let targetId = cur.id
         Task {
@@ -3025,6 +3028,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
                 self.thumbCache[targetId] = thumb
                 self.coverThumb = thumb
             }
+            if Player.writeCoverFile(image, songId: targetId) { self.coverFileId = targetId }
             let cols = Player.extractColors(image)
             if !cols.isEmpty {
                 self.colorCache[targetId] = cols
@@ -3051,6 +3055,25 @@ final class BackgroundTaskBox: @unchecked Sendable {
             }
         }
         return nil
+    }
+    // 锁屏大封面：ContentState 塞不下高清图，写 App Group 共享文件，
+    // widget 按 coverId 对上才读。压到 480px JPEG，够锁屏大图不糊
+    static func writeCoverFile(_ image: UIImage, songId: String) -> Bool {
+        guard let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") else { return false }
+        let side = 480.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+        let square = renderer.image { _ in
+            // 填满裁切成正方形（大封面 scaledToFill 显示，不留黑边）
+            let fill = max(side / image.size.width, side / image.size.height)
+            let w = image.size.width * fill, h = image.size.height * fill
+            image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
+        }
+        guard let data = square.jpegData(compressionQuality: 0.82) else { return false }
+        do {
+            try data.write(to: dir.appendingPathComponent("cover.jpg"), options: .atomic)
+            UserDefaults(suiteName: "group.com.az.cmusic.player")?.set(songId, forKey: "coverSongId")
+            return true
+        } catch { return false }
     }
     static func extractColors(_ image: UIImage) -> [String] {
         guard let cg = image.cgImage else { return [] }
@@ -3106,7 +3129,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
         let rawLyric = lyricOverride ?? currentLyric
         lastSentLyric = rawLyric
         let lyric = floatingLyrics ? rawLyric : ""
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb)
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb, coverId: coverFileId == cur.id ? cur.id : "")
         scheduleLyricSync(after: scheduleAfter)
         // 只领养本进程的活动：启动时上一进程的残留正在结束，不许领养；
         // 多余的活动（残留/重复请求）全部结束，只留一个
