@@ -1300,7 +1300,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
             return "照片转码失败，换一张试试"
         }
         if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
-            _ = try? jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)) != nil
+            _ = try? jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)
         }
         customCoverThumb = Player.makeThumb(square)
         UserDefaults.standard.set(customCoverThumb, forKey: "customCoverThumb")
