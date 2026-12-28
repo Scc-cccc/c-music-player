@@ -965,8 +965,9 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 模式和文件名存本地，重启保留；设置里可恢复默认）
     @Published var bgMode: String = UserDefaults.standard.string(forKey: "bgMode") ?? "default"
     @Published var bgFileName: String = UserDefaults.standard.string(forKey: "bgFileName") ?? ""
-    // 自定义背景调节：模糊 0-60、亮度 -1..1（负 = 变暗）、缩放 0.5-4、
-    // 位置偏移（pt）。设置里滑杆实时预览，存本地重启保留。
+    // 自定义背景调节：模糊 0-60、亮度 -1..1（负 = 变暗）滑杆调；
+    // 缩放 0.5-4、位置偏移（pt）在设置预览上双指捏合缩放+双指拖动移动，
+    // 实时预览（主页同源跟随），存本地重启保留。
     @Published var bgBlur: Double = UserDefaults.standard.double(forKey: "bgBlur")
     @Published var bgBrightness: Double = UserDefaults.standard.double(forKey: "bgBrightness")
     @Published var bgScale: Double = UserDefaults.standard.object(forKey: "bgScale") as? Double ?? 1
@@ -1701,6 +1702,16 @@ final class BackgroundTaskBox: @unchecked Sendable {
     func setBgOffsetY(_ v: Double) {
         bgOffsetY = min(600, max(-600, v))
         UserDefaults.standard.set(bgOffsetY, forKey: "bgOffsetY")
+    }
+    // 双指手势一次给全缩放+位置：夹范围后一起存，避免手势每帧写三次
+    func setBgTransform(scale: Double, offsetX: Double, offsetY: Double) {
+        bgScale = min(4, max(0.5, scale))
+        bgOffsetX = min(400, max(-400, offsetX))
+        bgOffsetY = min(600, max(-600, offsetY))
+        let d = UserDefaults.standard
+        d.set(bgScale, forKey: "bgScale")
+        d.set(bgOffsetX, forKey: "bgOffsetX")
+        d.set(bgOffsetY, forKey: "bgOffsetY")
     }
     func resetBgAdjust() {
         setBgBlur(0); setBgBrightness(0); setBgScale(1); setBgOffsetX(0); setBgOffsetY(0)
@@ -3979,6 +3990,115 @@ struct VideoBGView: UIViewRepresentable {
             player?.pause()
             player = nil
             currentURL = nil
+        }
+    }
+}
+
+// 自定义背景预览手势层：双指捏合缩放 + 双指拖动移动 + 双击重置缩放/位置。
+// 用 UIKit 识别器而不是 SwiftUI 手势：捏合和双指平移要同时识别、
+// 以捏合中心为锚点缩放，SwiftUI 组合手势两边都写 offset 会互相打架；
+// 双指平移也不和设置 Form 的单指滚动抢手势。
+// 预览是主页等比缩小（unit = 预览宽/屏宽）：平移量除以 unit 换回主页 pt，
+// 锚点同样换算到主页坐标，预览调成什么样主页就是什么样。
+struct BgTransformGestureView: UIViewRepresentable {
+    var unit: CGFloat
+    var screenSize: CGSize
+    var current: () -> (scale: Double, offsetX: Double, offsetY: Double)
+    var onTransform: (Double, Double, Double) -> Void
+    var onReset: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let c = context.coordinator
+        c.sync(from: self)
+        let pinch = UIPinchGestureRecognizer(target: c, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = c
+        let pan = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.handlePan(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        pan.delegate = c
+        let tap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.handleTap(_:)))
+        tap.numberOfTapsRequired = 2
+        tap.delegate = c
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.sync(from: self)
+    }
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var unit: CGFloat = 1
+        private var screenSize: CGSize = .zero
+        private var current: () -> (scale: Double, offsetX: Double, offsetY: Double) = { (1, 0, 0) }
+        private var onTransform: (Double, Double, Double) -> Void = { _, _, _ in }
+        private var onReset: () -> Void = {}
+        // 手势开始时抓的基准：整个手势都按基准算，不累积误差
+        private var base: (scale: Double, offsetX: Double, offsetY: Double)?
+        private var pinchScale: CGFloat = 1
+        private var panTranslation: CGPoint = .zero
+        private var anchor: CGPoint = .zero // 捏合中心，相对屏幕中心的主页 pt
+        func sync(from v: BgTransformGestureView) {
+            unit = v.unit; screenSize = v.screenSize
+            current = v.current; onTransform = v.onTransform; onReset = v.onReset
+        }
+        func gestureRecognizer(_ g: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        private func beginIfNeeded(location: CGPoint, in view: UIView) {
+            guard base == nil else { return }
+            base = current()
+            pinchScale = 1
+            panTranslation = .zero
+            // 捏合中心换到主页坐标（相对中心）：预览内位置按比例映射到全屏
+            let fx = view.bounds.width > 0 ? location.x / view.bounds.width : 0.5
+            let fy = view.bounds.height > 0 ? location.y / view.bounds.height : 0.5
+            anchor = CGPoint(x: (fx - 0.5) * screenSize.width,
+                             y: (fy - 0.5) * screenSize.height)
+        }
+        private func apply() {
+            guard let base = base else { return }
+            let newScale = min(4, max(0.5, base.scale * Double(pinchScale)))
+            // 以捏合中心为锚：缩放后锚点下的画面不动，
+            // offset' = anchor - (newScale/baseScale) * (anchor - baseOffset)
+            let ratio = base.scale > 0 ? newScale / base.scale : 1
+            let ox = Double(anchor.x) - ratio * (Double(anchor.x) - base.offsetX)
+                + Double(panTranslation.x / max(unit, 0.01))
+            let oy = Double(anchor.y) - ratio * (Double(anchor.y) - base.offsetY)
+                + Double(panTranslation.y / max(unit, 0.01))
+            onTransform(newScale, ox, oy)
+        }
+        private func endIfIdle(_ g: UIGestureRecognizer) {
+            if g.state == .ended || g.state == .cancelled || g.state == .failed {
+                // 另一只手势可能还活着（先松平移再松捏合）：都结束才清基准，
+                // 中途清了会以当前值重新抓基准造成跳变
+                let others = g.view?.gestureRecognizers?.filter {
+                    $0 !== g && ($0.state == .began || $0.state == .changed)
+                } ?? []
+                if others.isEmpty { base = nil }
+            }
+        }
+        @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
+            guard let view = g.view else { return }
+            if g.state == .began { beginIfNeeded(location: g.location(in: view), in: view) }
+            if g.state == .began || g.state == .changed {
+                pinchScale = g.scale
+                apply()
+            }
+            endIfIdle(g)
+        }
+        @objc func handlePan(_ g: UIPanGestureRecognizer) {
+            guard let view = g.view else { return }
+            if g.state == .began { beginIfNeeded(location: g.location(in: view), in: view) }
+            if g.state == .began || g.state == .changed {
+                panTranslation = g.translation(in: view)
+                apply()
+            }
+            endIfIdle(g)
+        }
+        @objc func handleTap(_ g: UITapGestureRecognizer) {
+            if g.state == .ended { base = nil; onReset() }
         }
     }
 }
@@ -6380,8 +6500,23 @@ struct SettingsView: View {
                         }
                         .frame(width: pw, height: ph)
                         .clipped()
+                        .overlay {
+                            BgTransformGestureView(
+                                unit: unit, screenSize: screen,
+                                current: { (p.bgScale, p.bgOffsetX, p.bgOffsetY) },
+                                onTransform: { p.setBgTransform(scale: $0, offsetX: $1, offsetY: $2) },
+                                onReset: { p.setBgTransform(scale: 1, offsetX: 0, offsetY: 0) })
+                        }
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .frame(maxWidth: .infinity)
+                        HStack {
+                            Text("缩放 \(String(format: "%.2fx", p.bgScale)) · 位置 \(Int(p.bgOffsetX)), \(Int(p.bgOffsetY))")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .font(.caption)
+                        Text("在预览上双指捏合缩放、双指拖动移动，双击重置缩放和位置；主页实时跟随。")
+                            .font(.caption).foregroundStyle(.secondary)
                         HStack {
                             Text("模糊").frame(width: 64, alignment: .leading)
                             MomentsSlider(value: Binding(get: { p.bgBlur }, set: { p.setBgBlur($0) }),
@@ -6395,24 +6530,6 @@ struct SettingsView: View {
                                           format: { $0 >= 0 ? "+\(Int($0 * 100))" : "\(Int($0 * 100))" })
                             Text(p.bgBrightness >= 0 ? "+\(Int(p.bgBrightness * 100))" : "\(Int(p.bgBrightness * 100))")
                                 .frame(width: 36).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Text("缩放").frame(width: 64, alignment: .leading)
-                            MomentsSlider(value: Binding(get: { p.bgScale }, set: { p.setBgScale($0) }),
-                                          range: 0.5...4, format: { String(format: "%.2fx", $0) })
-                            Text(String(format: "%.2fx", p.bgScale)).frame(width: 44).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Text("左右位置").frame(width: 64, alignment: .leading)
-                            MomentsSlider(value: Binding(get: { p.bgOffsetX }, set: { p.setBgOffsetX($0) }),
-                                          range: -400...400, format: { "\(Int($0))" })
-                            Text("\(Int(p.bgOffsetX))").frame(width: 36).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Text("上下位置").frame(width: 64, alignment: .leading)
-                            MomentsSlider(value: Binding(get: { p.bgOffsetY }, set: { p.setBgOffsetY($0) }),
-                                          range: -600...600, format: { "\(Int($0))" })
-                            Text("\(Int(p.bgOffsetY))").frame(width: 36).foregroundStyle(.secondary)
                         }
                         Button("重置调节") {
                             Haptics.tap()
@@ -6431,7 +6548,7 @@ struct SettingsView: View {
                         bgMsg = "已恢复默认背景"
                     }.disabled(p.bgMode == "default" || bgBusy)
                     if !bgMsg.isEmpty{ Text(bgMsg).font(.caption).foregroundStyle(.secondary) }
-                    Text("选图片或视频铺满主页背景，视频静音循环播放。模糊/亮度/缩放/位置滑杆实时预览，调节会保存，重启保留；换新背景时缩放和位置自动重置，模糊和亮度保留。恢复默认后回到随封面变色的背景。")
+                    Text("选图片或视频铺满主页背景，视频静音循环播放。模糊/亮度滑杆、缩放/位置双指捏合拖动，实时预览，调节会保存，重启保留；换新背景时缩放和位置自动重置，模糊和亮度保留。恢复默认后回到随封面变色的背景。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("歌曲缓存"){
