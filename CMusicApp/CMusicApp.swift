@@ -40,6 +40,23 @@ enum SongSortMode: String {
     }
 }
 
+// 锁屏/灵动岛显示方式：App 蓝色卡 = 自有 Live Activity（大封面/歌词），
+// 系统卡 = iOS Now Playing 元数据驱动的系统播放卡/灵动岛媒体显示，
+// 都显示 = 两套并存（会重复）。默认 App 蓝色，设置里可改，立即生效。
+enum LockScreenDisplayMode: String, CaseIterable, Identifiable {
+    case app, system, both
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .app: return "App 蓝色卡"
+        case .system: return "系统卡"
+        case .both: return "都显示"
+        }
+    }
+    var showsLiveActivity: Bool { self != .system }
+    var showsSystemCard: Bool { self != .app }
+}
+
 func sortedSongs(_ songs: [Song], mode: SongSortMode, ascending: Bool) -> [Song] {
     let indexed = Array(songs.enumerated())
     func finish(_ items: [(offset: Int, element: Song)]) -> [Song] { items.map { $0.element } }
@@ -860,6 +877,10 @@ final class BackgroundTaskBox: @unchecked Sendable {
     private var thumbCache: [String: Data] = [:]
     // App Group 高清封面文件当前对应的歌曲 id（锁屏大封面）
     private var coverFileId = ""
+    // 系统卡封面缓存（比灵动岛 2.8KB 缩略图清楚）：下载封面时顺手留一份，
+    // 或从 App Group 高清封面文件读；按歌曲 id 校验，防串上一首
+    private var nowPlayingArtwork: UIImage?
+    private var nowPlayingArtworkSongId = ""
     private var lastSentLyric = "\u{1}"
     private var lyricCache: [String: [LyricLine]] = [:]
     private var lyricCacheAt: [String: Date] = [:]
@@ -884,6 +905,10 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 真悬浮窗，退出 App 后歌词只能显示在灵动岛和锁屏。默认开，设置里可关；
     // 关掉后灵动岛/锁屏只显示歌名歌手和控制按钮，不显示歌词
     @Published var floatingLyrics: Bool = UserDefaults.standard.object(forKey: "floatingLyrics") as? Bool ?? true
+    // 锁屏显示选择：App 蓝色卡 / 系统卡 / 都显示，默认 App 蓝色；
+    // 存本地重启保留，设置里切换立即启停 Live Activity 与系统元数据
+    @Published var lockScreenDisplayMode: LockScreenDisplayMode =
+        LockScreenDisplayMode(rawValue: UserDefaults.standard.string(forKey: "lockScreenDisplayMode") ?? "") ?? .app
     // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
     // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
@@ -1087,7 +1112,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
         // 远程命令启动就注册：只在 start() 里注册的话，暂停后进程被
         // 系统回收/重启时锁屏磁贴点了没人接（Now Playing 还挂着）
         setupRemoteCommands()
-        // 清掉旧版遗留的系统 Now Playing 元数据，启动即只剩蓝色卡
+        // 按锁屏显示选择同步系统 Now Playing 元数据（默认 App 蓝色 = 清掉，
+        // 选了系统卡/都显示且有歌时发布；启动还没选歌时统一清残留）
         updateNowPlaying()
         // 上一进程被杀（划掉后台）时灵动岛活动不会自己结束，staleDate
         // 之前是 nil，残留能挂几个小时。新进程启动时还没选歌，系统里
@@ -1205,6 +1231,22 @@ final class BackgroundTaskBox: @unchecked Sendable {
         UserDefaults.standard.set(floatingLyrics, forKey: "floatingLyrics")
         if !floatingLyrics { lyricTask?.cancel(); lyricTask = nil }
         syncLiveActivity()
+    }
+    // 锁屏显示切换立即生效：选系统卡马上结束蓝色 Live Activity 并发布
+    // 系统元数据；选 App 蓝色马上清系统元数据并同步/重建蓝色卡；
+    // 都显示两套一起同步。没选歌时两边都清干净，下次选歌按选择走。
+    func setLockScreenDisplayMode(_ mode: LockScreenDisplayMode) {
+        lockScreenDisplayMode = mode
+        applyLockScreenDisplayMode()
+    }
+    func applyLockScreenDisplayMode() {
+        UserDefaults.standard.set(lockScreenDisplayMode.rawValue, forKey: "lockScreenDisplayMode")
+        if lockScreenDisplayMode.showsLiveActivity {
+            syncLiveActivity()
+        } else {
+            endLiveActivity()
+        }
+        updateNowPlaying()
     }
     var lyricAdvanceIsPerSong: Bool {
         guard let id = song?.id else { return false }
@@ -1874,6 +1916,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
                     // 实际时长这时才可信，顺带做歌词版本对齐检查
                     self.applyPendingSeekIfNeeded()
                     self.maybeAlignLyrics()
+                    // 真实时长这时才可信，系统卡时长/进度同步一次
+                    self.updateNowPlaying()
                 }
                 return
             }
@@ -1955,16 +1999,56 @@ final class BackgroundTaskBox: @unchecked Sendable {
             if preloadingSongId == targetId { preloadingSongId = "" }
         }
     }
-    // 只留蓝色 Live Activity：不再发布系统 Now Playing 元数据，
-    // 锁屏系统播放卡和系统灵动岛媒体显示随之消失，不与蓝色卡重复。
-    // 远程命令 handler 仍注册保留（setupRemoteCommands 不动）：
-    // 但没有元数据时系统可能不把本 App 当 Now Playing 应用，
-    // 耳机/车载等远程命令是否送达不保证；锁屏控制走蓝色卡的
-    // LiveActivityIntent。playbackState 仍同步播放/暂停状态。
+    // 系统卡由 Now Playing 元数据驱动：选系统卡/都显示才发布歌名/歌手/
+    // 专辑/封面/时长/进度/速率，锁屏系统播放卡、系统灵动岛媒体显示、
+    // 控制中心和耳机/车载都读它；选 App 蓝色卡则清掉元数据，只留
+    // 自有 Live Activity，不重复。远程命令 handler 始终注册保留。
+    // 切歌/播放/暂停/seek 落稳/封面下载完都经 syncLiveActivity 或
+    // 直接调用走到这里刷新，进度靠 elapsed + rate 由系统外推，
+    // 不用每秒重发。
     private func updateNowPlaying() {
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        MPNowPlayingInfoCenter.default().playbackState =
-            song == nil ? .stopped : (playing ? .playing : .paused)
+        let center = MPNowPlayingInfoCenter.default()
+        center.playbackState = song == nil ? .stopped : (playing ? .playing : .paused)
+        guard lockScreenDisplayMode.showsSystemCard, let cur = song else {
+            center.nowPlayingInfo = nil
+            return
+        }
+        // 时长/进度只认当前歌的播放器：切歌解析期间 av 还是上一首，
+        // 拿它的时长/位置发系统卡会串歌，这时退回标注时长 + progress
+        let isCurrentPlayer = loadedSongId == cur.id && !loadedURL.isEmpty
+        let total = isCurrentPlayer && duration > 0 ? duration : cur.durationSec
+        var elapsed = isCurrentPlayer ? playhead : progress * total
+        if !elapsed.isFinite || elapsed < 0 { elapsed = 0 }
+        if total > 0 { elapsed = min(elapsed, total) }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: cur.title,
+            MPMediaItemPropertyArtist: cur.artist,
+            MPMediaItemPropertyAlbumTitle: cur.album,
+            MPMediaItemPropertyMediaType: MPMediaType.music.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+        ]
+        if total > 0 { info[MPMediaItemPropertyPlaybackDuration] = total }
+        if let artwork = nowPlayingArtworkImage(for: cur) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+        center.nowPlayingInfo = info
+    }
+    // 系统卡封面：优先内存缓存的高清图，其次 App Group 封面文件，
+    // 再退回灵动岛小缩略图；都按歌曲 id 对上才用，防串上一首
+    private func nowPlayingArtworkImage(for cur: Song) -> UIImage? {
+        if nowPlayingArtworkSongId == cur.id, let img = nowPlayingArtwork { return img }
+        if coverFileId == cur.id,
+           let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
+           let img = UIImage(contentsOfFile: dir.appendingPathComponent("cover.jpg").path) {
+            nowPlayingArtwork = img
+            nowPlayingArtworkSongId = cur.id
+            return img
+        }
+        if let thumb = coverThumb, let img = UIImage(data: thumb) { return img }
+        return nil
     }
     private var remoteCommandsSet = false
     // 远程命令 handler 是同步返回的：必须在返回前同步 beginBackgroundTask
@@ -3022,6 +3106,10 @@ final class BackgroundTaskBox: @unchecked Sendable {
     }
     func refreshCoverColors() {
         coverThumb = nil
+        if nowPlayingArtworkSongId != song?.id {
+            nowPlayingArtwork = nil
+            nowPlayingArtworkSongId = ""
+        }
         guard let cur = song, let url = coverURL(cur.img) else { coverColors = []; coverFileId = ""; return }
         if let cached = colorCache[cur.id] { coverColors = cached }
         if let thumb = thumbCache[cur.id] { coverThumb = thumb }
@@ -3041,6 +3129,9 @@ final class BackgroundTaskBox: @unchecked Sendable {
                 self.coverThumb = thumb
             }
             if Player.writeCoverFile(image, songId: targetId) { self.coverFileId = targetId }
+            // 系统卡封面留高清版（原图可能很大，压到 600px 方图够用）
+            self.nowPlayingArtwork = Player.makeArtwork(image)
+            self.nowPlayingArtworkSongId = targetId
             let cols = Player.extractColors(image)
             if !cols.isEmpty {
                 self.colorCache[targetId] = cols
@@ -3067,6 +3158,16 @@ final class BackgroundTaskBox: @unchecked Sendable {
             }
         }
         return nil
+    }
+    // 系统卡封面：600px 方图填满裁切，内存里只留当前一首
+    static func makeArtwork(_ image: UIImage) -> UIImage {
+        let side = 600.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+        return renderer.image { _ in
+            let fill = max(side / image.size.width, side / image.size.height)
+            let w = image.size.width * fill, h = image.size.height * fill
+            image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
+        }
     }
     // 锁屏大封面：ContentState 塞不下高清图，写 App Group 共享文件，
     // widget 按 coverId 对上才读。压到 480px JPEG，够锁屏大图不糊
@@ -3121,7 +3222,13 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 让岛上换句尽量和唱到那句同时（App 内歌词不受影响，仍按真实时间）
     func syncLiveActivity(lyricOverride: String? = nil, scheduleAfter: Double = 0) {
         writeWidgetSnapshot()
-        guard let cur = song else { endLiveActivity(); return }
+        guard let cur = song else { endLiveActivity(); updateNowPlaying(); return }
+        // 只选系统卡时不建蓝色 Live Activity：切歌/暂停/seek/封面等
+        // 所有同步入口统一改走系统元数据刷新，桌面歌词小组件不受影响
+        guard lockScreenDisplayMode.showsLiveActivity else { updateNowPlaying(); return }
+        // 都显示时先刷系统卡：实时活动被系统关掉也不能连累系统卡不更新；
+        // 只选蓝色时 updateNowPlaying 内部清元数据，不会误发
+        updateNowPlaying()
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         lastActivityHeartbeatAt = Date()
         let now = playhead
@@ -6644,6 +6751,15 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     MomentsToggleRow(title: "悬浮歌词（灵动岛/锁屏）", isOn: $p.floatingLyrics)
                         .onChange(of: p.floatingLyrics) { _, _ in p.applyFloatingLyrics() }
+                    Picker("锁屏显示", selection: $p.lockScreenDisplayMode) {
+                        ForEach(LockScreenDisplayMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: p.lockScreenDisplayMode) { _, _ in p.applyLockScreenDisplayMode() }
+                    Text("App 蓝色卡是 C Music 自己的锁屏/灵动岛卡（大封面、歌词、播放按钮）；系统卡是 iOS 自带的播放卡（耳机、车载、控制中心都认它）；都显示就是两张一起出现，会重复。切换立即生效并保存。只选蓝色卡时，设备完全未认证（Face ID 没匹配）锁屏按钮可能要先认证；只选系统卡时悬浮歌词不显示。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Picker("定时关闭", selection: $p.sleepMinutes) {
                         Text("关闭").tag(0)
                         ForEach([5, 10, 15, 20, 30, 45, 60, 90, 120], id: \.self) { mins in
