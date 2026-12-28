@@ -9,16 +9,23 @@ func widgetHex(_ s: String) -> Color {
     return Color(red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
 }
 
+// 自定义照片：优先读 App Group 原图；自签剥掉 App Group 时，
+// 回退到 ContentState 内嵌的宽幅小图。锁屏整卡背景和灵动岛小图共用。
+func customPhotoImage(_ state: CMusicActivityAttributes.ContentState) -> UIImage? {
+    guard !state.customCoverId.isEmpty else { return nil }
+    if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
+       let data = try? Data(contentsOf: dir.appendingPathComponent("custom-cover.jpg")),
+       let image = UIImage(data: data) {
+        return image
+    }
+    if let data = state.coverData { return UIImage(data: data) }
+    return nil
+}
+
 struct CoverView: View {
     var state: CMusicActivityAttributes.ContentState
     var size: CGFloat
-    // 自定义照片封面：版本对上才读，优先于歌曲封面（蓝色卡/灵动岛都用）
-    var customImage: UIImage? {
-        guard !state.customCoverId.isEmpty,
-              let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
-              let data = try? Data(contentsOf: dir.appendingPathComponent("custom-cover.jpg")) else { return nil }
-        return UIImage(data: data)
-    }
+    var customImage: UIImage? { customPhotoImage(state) }
     // App Group 高清封面（锁屏大图）；coverId 对不上不读，防串上一首
     var fileImage: UIImage? {
         guard !state.coverId.isEmpty,
@@ -32,12 +39,7 @@ struct CoverView: View {
             if let ui = customImage ?? (size >= 64 ? fileImage : nil) {
                 Image(uiImage: ui).resizable().scaledToFill()
             } else if let data = state.coverData, let ui = UIImage(data: data) {
-                // 自定义封面时 coverData 内嵌的是自定义小图（共享文件读不到的兜底）
-                if state.customCoverId.isEmpty {
-                    Image(uiImage: ui).resizable().scaledToFit()
-                } else {
-                    Image(uiImage: ui).resizable().scaledToFill()
-                }
+                Image(uiImage: ui).resizable().scaledToFit()
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22)
                     .fill(LinearGradient(colors: (state.colors.isEmpty ? ["7C3AED"] : state.colors).map(widgetHex),
@@ -111,31 +113,69 @@ struct ControlsView: View {
 
 struct LockScreenView: View {
     var state: CMusicActivityAttributes.ContentState
+    // 自定义照片铺满整张蓝色锁屏卡作背景，不再只当左侧小封面
+    var backgroundImage: UIImage? { customPhotoImage(state) }
     var body: some View {
-        // 适配 Live Activity 高度：封面 72 + 紧凑间距，总高约 140，避免上下裁切
+        // 适配 Live Activity 高度：内容区 72 + 紧凑间距，总高约 140，避免上下裁切
         VStack(spacing: 6) {
             HStack(spacing: 12) {
-                CoverView(state: state, size: 72)
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                // 有自定义背景时去掉左侧小封面，避免同一张照片重复出现；
+                // 没设/读不到照片时仍显示歌曲封面和默认底色
+                if backgroundImage == nil {
+                    CoverView(state: state, size: 72)
+                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.title).font(.headline.bold()).lineLimit(1)
+                        .foregroundStyle(.white)
                     Text(state.album.isEmpty ? state.artist : "\(state.artist) · \(state.album)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption)
+                        .foregroundStyle(backgroundImage == nil ? Color.secondary : Color.white.opacity(0.78))
+                        .lineLimit(1)
                     if !state.lyric.isEmpty {
-                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.92)).lineLimit(1)
                             .contentTransition(.opacity)
                             .animation(.easeInOut(duration: 0.25), value: state.lyric)
                     }
                 }
+                .shadow(color: .black.opacity(backgroundImage == nil ? 0 : 0.45), radius: 3, y: 1)
                 Spacer(minLength: 0)
             }
             .frame(height: 72)
             ProgressLine(state: state)
+                .shadow(color: .black.opacity(backgroundImage == nil ? 0 : 0.35), radius: 2, y: 1)
             ControlsView(state: state, big: 28)
+                .shadow(color: .black.opacity(backgroundImage == nil ? 0 : 0.45), radius: 3, y: 1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .activityBackgroundTint(widgetHex(state.colors.first ?? "312E81").opacity(0.55))
+        .frame(maxWidth: .infinity)
+        .background {
+            if let backgroundImage {
+                GeometryReader { geo in
+                    ZStack {
+                        Image(uiImage: backgroundImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                        // 暗色遮罩：照片保留可见，歌名/歌词/进度/按钮压在上面也读得清
+                        LinearGradient(
+                            colors: [.black.opacity(0.18), .black.opacity(0.34), .black.opacity(0.58)],
+                            startPoint: .top, endPoint: .bottom)
+                        LinearGradient(
+                            colors: [.black.opacity(0.34), .black.opacity(0.04)],
+                            startPoint: .leading, endPoint: .trailing)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .activityBackgroundTint(backgroundImage == nil
+            ? widgetHex(state.colors.first ?? "312E81").opacity(0.55)
+            : Color.black.opacity(0.35))
         .activitySystemActionForegroundColor(.white)
     }
 }

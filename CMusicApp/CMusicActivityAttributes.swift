@@ -16,8 +16,8 @@ struct CMusicActivityAttributes: ActivityAttributes {
         var coverData: Data? = nil
         // App Group 高清封面文件对应的歌曲 id（锁屏大封面用；对不上就不读文件，防串上一首）
         var coverId: String = ""
-        // 自定义封面版本（App Group custom-cover.jpg）；非空时优先于歌曲封面，
-        // 版本变化也逼 Live Activity 真更新，不吃旧图缓存
+        // 自定义背景版本（App Group custom-cover.jpg）；非空时照片铺满整张
+        // 蓝色锁屏卡，coverData 内嵌宽幅小图兜底；版本变化逼真更新不吃旧图
         var customCoverId: String = ""
     }
     var appName: String = "C Music"

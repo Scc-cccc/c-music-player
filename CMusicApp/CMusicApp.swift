@@ -911,12 +911,12 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 存本地重启保留，设置里切换立即启停 Live Activity 与系统元数据
     @Published var lockScreenDisplayMode: LockScreenDisplayMode =
         LockScreenDisplayMode(rawValue: UserDefaults.standard.string(forKey: "lockScreenDisplayMode") ?? "") ?? .app
-    // 蓝色卡自定义照片封面版本：照片存 App Group custom-cover.jpg，
-    // 版本存共享区，widget 按版本读图；非空优先于歌曲封面，清除即恢复
+    // 蓝色卡自定义照片背景版本：照片存 App Group custom-cover.jpg，
+    // 版本存共享区，widget 按版本读图铺满整张锁屏卡；清除即恢复默认
     @Published var customCoverVersion: String =
         UserDefaults(suiteName: "group.com.az.cmusic.player")?.string(forKey: "customCoverVersion") ?? UserDefaults.standard.string(forKey: "customCoverVersion") ?? ""
-    // 自定义封面小图兜底：自签可能剥掉 App Group，widget 读不到共享文件时
-    // 靠 ContentState.coverData 内嵌这张小图显示，不至于设置了没显示
+    // 自定义背景宽幅小图兜底：自签可能剥掉 App Group，widget 读不到共享文件时
+    // 靠 ContentState.coverData 内嵌这张小图铺背景，不至于设置了没显示
     var customCoverThumb: Data? = UserDefaults.standard.data(forKey: "customCoverThumb")
     // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
@@ -1146,7 +1146,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
             UserDefaults.standard.set(bgMode, forKey: "bgMode")
             UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
         }
-        // 自定义封面文件丢了就清版本，回歌曲封面，不留坏状态
+        // 自定义背景文件丢了就清版本，回默认锁屏卡，不留坏状态
         if !customCoverVersion.isEmpty, customCoverImage() == nil, customCoverThumb == nil {
             customCoverVersion = ""
             UserDefaults(suiteName: "group.com.az.cmusic.player")?.removeObject(forKey: "customCoverVersion")
@@ -1255,6 +1255,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
     }
     func applyLockScreenDisplayMode() {
         UserDefaults.standard.set(lockScreenDisplayMode.rawValue, forKey: "lockScreenDisplayMode")
+        // 切到 App 蓝色先彻底清系统卡再同步蓝色卡，防切换瞬间系统卡残留
+        if !lockScreenDisplayMode.showsSystemCard { clearSystemNowPlaying() }
         if lockScreenDisplayMode.showsLiveActivity {
             syncLiveActivity()
         } else {
@@ -1262,8 +1264,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
         }
         updateNowPlaying()
     }
-    // 自定义照片封面（蓝色卡/灵动岛）：居中裁方图压 600px 存 App Group，
-    // 版本号一起更新并立即同步 Live Activity；系统卡仍用歌曲封面
+    // 自定义照片背景（整张蓝色锁屏卡，灵动岛用小图）：保留原比例存
+    // App Group，显示时 scaledToFill 居中裁切铺满；系统卡仍用歌曲封面
     func customCoverImage() -> UIImage? {
         if !customCoverVersion.isEmpty,
            let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
@@ -1290,19 +1292,15 @@ final class BackgroundTaskBox: @unchecked Sendable {
         guard let image = image, image.size.width > 0, image.size.height > 0 else {
             return "这张照片解码失败（格式不支持），换一张 JPG/PNG/HEIC 试试"
         }
-        let side = 600.0
-        let square = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
-            let fill = max(side / image.size.width, side / image.size.height)
-            let w = image.size.width * fill, h = image.size.height * fill
-            image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
-        }
-        guard let jpeg = square.jpegData(compressionQuality: 0.85) else {
+        // 不再裁成方形：整卡是宽幅，保留照片原比例（解码时已限长边 1200px），
+        // 锁屏 scaledToFill 居中铺满，横图不被方图先裁掉一截
+        guard let jpeg = image.jpegData(compressionQuality: 0.85) else {
             return "照片转码失败，换一张试试"
         }
         if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
             _ = try? jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)
         }
-        customCoverThumb = Player.makeThumb(square)
+        customCoverThumb = Player.makeBackgroundThumb(image)
         UserDefaults.standard.set(customCoverThumb, forKey: "customCoverThumb")
         customCoverVersion = UUID().uuidString
         UserDefaults.standard.set(customCoverVersion, forKey: "customCoverVersion")
@@ -2080,18 +2078,27 @@ final class BackgroundTaskBox: @unchecked Sendable {
     }
     // 系统卡由 Now Playing 元数据驱动：选系统卡/都显示才发布歌名/歌手/
     // 专辑/封面/时长/进度/速率，锁屏系统播放卡、系统灵动岛媒体显示、
-    // 控制中心和耳机/车载都读它；选 App 蓝色卡则清掉元数据，只留
-    // 自有 Live Activity，不重复。远程命令 handler 始终注册保留。
+    // 控制中心和耳机/车载都读它；选 App 蓝色卡则元数据清 nil 且
+    // playbackState 停报（.stopped）——只清元数据、还上报 playing/paused
+    // 时系统仍认这个 App 是当前播放源，照样在锁屏生成系统卡（0.5.2
+    // 实测：选 App 显示仍能看到系统卡，根因就是先无条件报了状态）。
+    // 代价：App 蓝色模式下耳机/车载/控制中心远程控制可能不被系统路由，
+    // 蓝色卡按钮走 Intent 不受影响。远程命令 handler 始终注册保留。
     // 切歌/播放/暂停/seek 落稳/封面下载完都经 syncLiveActivity 或
     // 直接调用走到这里刷新，进度靠 elapsed + rate 由系统外推，
     // 不用每秒重发。
-    private func updateNowPlaying() {
+    private func clearSystemNowPlaying() {
         let center = MPNowPlayingInfoCenter.default()
-        center.playbackState = song == nil ? .stopped : (playing ? .playing : .paused)
+        center.playbackState = .stopped
+        center.nowPlayingInfo = nil
+    }
+    private func updateNowPlaying() {
         guard lockScreenDisplayMode.showsSystemCard, let cur = song else {
-            center.nowPlayingInfo = nil
+            clearSystemNowPlaying()
             return
         }
+        let center = MPNowPlayingInfoCenter.default()
+        center.playbackState = playing ? .playing : .paused
         // 时长/进度只认当前歌的播放器：切歌解析期间 av 还是上一首，
         // 拿它的时长/位置发系统卡会串歌，这时退回标注时长 + progress
         let isCurrentPlayer = loadedSongId == cur.id && !loadedURL.isEmpty
@@ -3238,6 +3245,21 @@ final class BackgroundTaskBox: @unchecked Sendable {
         }
         return nil
     }
+    // 自定义背景兜底小图：宽幅填满裁切（和整卡同比例），压到 2.8KB 内
+    // 内嵌 ContentState；App Group 读不到时 widget 靠它铺背景（会糊，但能显示）
+    static func makeBackgroundThumb(_ image: UIImage) -> Data? {
+        for size in [CGSize(width: 160, height: 64), CGSize(width: 128, height: 52), CGSize(width: 96, height: 40)] {
+            let small = UIGraphicsImageRenderer(size: size).image { _ in
+                let fill = max(size.width / image.size.width, size.height / image.size.height)
+                let w = image.size.width * fill, h = image.size.height * fill
+                image.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+            }
+            for q in [0.6, 0.45, 0.32] {
+                if let d = small.jpegData(compressionQuality: q), d.count <= 2800 { return d }
+            }
+        }
+        return nil
+    }
     // 系统卡封面：600px 方图填满裁切，内存里只留当前一首
     static func makeArtwork(_ image: UIImage) -> UIImage {
         let side = 600.0
@@ -3327,7 +3349,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
         let rawLyric = lyricOverride ?? currentLyric
         lastSentLyric = rawLyric
         let lyric = floatingLyrics ? rawLyric : ""
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: customCoverVersion.isEmpty ? coverThumb : (customCoverThumb ?? coverThumb), coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion)
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: customCoverVersion.isEmpty ? coverThumb : customCoverThumb, coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion)
         scheduleLyricSync(after: scheduleAfter)
         // 只领养本进程的活动：启动时上一进程的残留正在结束，不许领养；
         // 多余的活动（残留/重复请求）全部结束，只留一个
@@ -6863,26 +6885,26 @@ struct SettingsView: View {
                     Text("App 蓝色卡是 C Music 自己的锁屏/灵动岛卡（大封面、歌词、播放按钮）；系统卡是 iOS 自带的播放卡（耳机、车载、控制中心都认它）；都显示就是两张一起出现，会重复。切换立即生效并保存。只选蓝色卡时，设备完全未认证（Face ID 没匹配）锁屏按钮可能要先认证；只选系统卡时悬浮歌词不显示。")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Text("蓝色卡封面")
+                        Text("蓝色卡背景")
                         Spacer()
                         if let coverPreview = coverPreview {
                             Image(uiImage: coverPreview).resizable().scaledToFill()
-                                .frame(width: 44, height: 44)
+                                .frame(width: 64, height: 36)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
-                        Text(p.customCoverVersion.isEmpty ? "歌曲封面" : "自定义照片")
+                        Text(p.customCoverVersion.isEmpty ? "默认" : "自定义照片背景")
                             .foregroundStyle(.secondary)
                     }
                     PhotosPicker(selection: $coverPhotoItem, matching: .images) {
-                        Label(coverBusy ? "处理中…" : "从相册选择封面照片", systemImage: "photo")
+                        Label(coverBusy ? "处理中…" : "从相册选择背景照片", systemImage: "photo")
                     }.disabled(coverBusy)
-                    Button("清除自定义封面（恢复歌曲封面）") {
+                    Button("清除自定义背景（恢复默认）") {
                         Haptics.tap()
                         p.clearCustomCover()
-                        coverMsg = "已恢复歌曲封面"
+                        coverMsg = "已恢复默认蓝色卡"
                     }.disabled(p.customCoverVersion.isEmpty || coverBusy)
                     if !coverMsg.isEmpty { Text(coverMsg).font(.caption).foregroundStyle(.secondary) }
-                    Text("选的照片会代替蓝色卡和灵动岛上的歌曲封面，所有歌都显示这张，居中裁成方形；清除后恢复每首歌自己的封面。系统卡不受影响。")
+                    Text("选的照片铺满整张蓝色锁屏卡作背景，歌名、歌词、进度和播放按钮显示在照片上，并加暗色遮罩保证看得清；所有歌都用这张，灵动岛显示这张照片的小图。清除后恢复歌曲封面和默认底色。系统卡不受影响。")
                         .font(.caption).foregroundStyle(.secondary)
                     Picker("定时关闭", selection: $p.sleepMinutes) {
                         Text("关闭").tag(0)
@@ -7091,7 +7113,7 @@ struct SettingsView: View {
                     } else {
                         Haptics.tap()
                         coverPreview = p.customCoverImage()
-                        coverMsg = "已设为蓝色卡封面，锁屏/灵动岛立即显示"
+                        coverMsg = "已设为蓝色卡背景，锁屏整卡立即显示"
                     }
                 }
             }
