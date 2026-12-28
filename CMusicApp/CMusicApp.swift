@@ -918,6 +918,11 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 自定义背景宽幅小图兜底：自签可能剥掉 App Group，widget 读不到共享文件时
     // 靠 ContentState.coverData 内嵌这张小图铺背景，不至于设置了没显示
     var customCoverThumb: Data? = UserDefaults.standard.data(forKey: "customCoverThumb")
+    // 蓝色卡背景预览调节：缩放 1-4x，偏移为卡宽/卡高的比例（-0.5~0.5），
+    // 预览和锁屏卡同比例换算，调成什么样锁屏就是什么样；本地+共享区都存
+    @Published var customCoverScale: Double = UserDefaults.standard.object(forKey: "customCoverScale") as? Double ?? 1
+    @Published var customCoverOffsetX: Double = UserDefaults.standard.double(forKey: "customCoverOffsetX")
+    @Published var customCoverOffsetY: Double = UserDefaults.standard.double(forKey: "customCoverOffsetY")
     // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
     // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
@@ -1300,6 +1305,9 @@ final class BackgroundTaskBox: @unchecked Sendable {
         if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
             _ = try? jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)
         }
+        // 换新照片重置调节，避免上一张的缩放偏移套到新图上
+        customCoverScale = 1; customCoverOffsetX = 0; customCoverOffsetY = 0
+        persistCustomCoverTransform()
         customCoverThumb = Player.makeBackgroundThumb(image)
         UserDefaults.standard.set(customCoverThumb, forKey: "customCoverThumb")
         customCoverVersion = UUID().uuidString
@@ -1311,11 +1319,33 @@ final class BackgroundTaskBox: @unchecked Sendable {
         syncLiveActivity()
         return nil
     }
+    func persistCustomCoverTransform() {
+        let d = UserDefaults.standard
+        d.set(customCoverScale, forKey: "customCoverScale")
+        d.set(customCoverOffsetX, forKey: "customCoverOffsetX")
+        d.set(customCoverOffsetY, forKey: "customCoverOffsetY")
+        if let shared = UserDefaults(suiteName: "group.com.az.cmusic.player") {
+            shared.set(customCoverScale, forKey: "customCoverScale")
+            shared.set(customCoverOffsetX, forKey: "customCoverOffsetX")
+            shared.set(customCoverOffsetY, forKey: "customCoverOffsetY")
+            shared.synchronize()
+        }
+    }
+    // 预览手势回调：offset 是锁屏卡 pt，换成比例存；立即同步锁屏卡
+    func setCustomCoverTransform(scale: Double, offsetX: Double, offsetY: Double, cardSize: CGSize) {
+        customCoverScale = min(4, max(1, scale))
+        customCoverOffsetX = min(0.5, max(-0.5, cardSize.width > 0 ? offsetX / cardSize.width : 0))
+        customCoverOffsetY = min(0.5, max(-0.5, cardSize.height > 0 ? offsetY / cardSize.height : 0))
+        persistCustomCoverTransform()
+        syncLiveActivity()
+    }
     func clearCustomCover() {
         if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("custom-cover.jpg"))
         }
         customCoverThumb = nil
+        customCoverScale = 1; customCoverOffsetX = 0; customCoverOffsetY = 0
+        persistCustomCoverTransform()
         UserDefaults.standard.removeObject(forKey: "customCoverThumb")
         UserDefaults.standard.removeObject(forKey: "customCoverVersion")
         customCoverVersion = ""
@@ -3349,7 +3379,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
         let rawLyric = lyricOverride ?? currentLyric
         lastSentLyric = rawLyric
         let lyric = floatingLyrics ? rawLyric : ""
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: customCoverVersion.isEmpty ? coverThumb : customCoverThumb, coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion)
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: customCoverVersion.isEmpty ? coverThumb : customCoverThumb, coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion, coverScale: customCoverScale, coverOffsetX: customCoverOffsetX, coverOffsetY: customCoverOffsetY)
         scheduleLyricSync(after: scheduleAfter)
         // 只领养本进程的活动：启动时上一进程的残留正在结束，不许领养；
         // 多余的活动（残留/重复请求）全部结束，只留一个
@@ -6898,6 +6928,46 @@ struct SettingsView: View {
                     PhotosPicker(selection: $coverPhotoItem, matching: .images) {
                         Label(coverBusy ? "处理中…" : "从相册选择背景照片", systemImage: "photo")
                     }.disabled(coverBusy)
+                    // 宽卡预览调节：和锁屏蓝色卡同宽高比，照片+遮罩同效果，
+                    // 双指捏合缩放、双指拖动移动、双击重置，锁屏实时跟随
+                    if let coverPreview = coverPreview, !p.customCoverVersion.isEmpty {
+                        let cardW = UIScreen.main.bounds.width - 32
+                        let cardH: CGFloat = 140
+                        let pw = min(cardW, 340)
+                        let ph = pw * cardH / cardW
+                        let unit = pw / cardW
+                        ZStack {
+                            Color.black
+                            Image(uiImage: coverPreview).resizable().scaledToFill()
+                                .frame(width: pw, height: ph)
+                                .scaleEffect(p.customCoverScale)
+                                .offset(x: p.customCoverOffsetX * pw, y: p.customCoverOffsetY * ph)
+                            LinearGradient(colors: [.black.opacity(0.18), .black.opacity(0.34), .black.opacity(0.58)],
+                                           startPoint: .top, endPoint: .bottom)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("歌名预览").font(.headline.bold()).foregroundStyle(.white)
+                                Text("歌手 · 专辑").font(.caption).foregroundStyle(.white.opacity(0.78))
+                                Spacer()
+                                Image(systemName: "play.circle.fill").font(.system(size: 28)).foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .padding(12)
+                            .frame(width: pw, height: ph, alignment: .leading)
+                        }
+                        .frame(width: pw, height: ph)
+                        .clipped()
+                        .overlay {
+                            BgTransformGestureView(
+                                unit: unit, screenSize: CGSize(width: cardW, height: cardH),
+                                current: { (p.customCoverScale, p.customCoverOffsetX * cardW, p.customCoverOffsetY * cardH) },
+                                onTransform: { p.setCustomCoverTransform(scale: $0, offsetX: $1, offsetY: $2, cardSize: CGSize(width: cardW, height: cardH)) },
+                                onReset: { p.setCustomCoverTransform(scale: 1, offsetX: 0, offsetY: 0, cardSize: CGSize(width: cardW, height: cardH)) })
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .frame(maxWidth: .infinity)
+                        Text("预览上双指捏合缩放（\(String(format: "%.2fx", p.customCoverScale))）、双指拖动移动，双击重置；调节自动保存，锁屏蓝色卡按这个显示。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Button("清除自定义背景（恢复默认）") {
                         Haptics.tap()
                         p.clearCustomCover()
@@ -7113,7 +7183,7 @@ struct SettingsView: View {
                     } else {
                         Haptics.tap()
                         coverPreview = p.customCoverImage()
-                        coverMsg = "已设为蓝色卡背景，锁屏整卡立即显示"
+                        coverMsg = "已设为蓝色卡背景，在下方预览上双指捏合/拖动调节"
                     }
                 }
             }

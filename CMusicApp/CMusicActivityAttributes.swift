@@ -19,6 +19,10 @@ struct CMusicActivityAttributes: ActivityAttributes {
         // 自定义背景版本（App Group custom-cover.jpg）；非空时照片铺满整张
         // 蓝色锁屏卡，coverData 内嵌宽幅小图兜底；版本变化逼真更新不吃旧图
         var customCoverId: String = ""
+        // 背景预览调节：缩放 1-4x，偏移为卡宽/卡高比例，widget 按此显示
+        var coverScale: Double = 1
+        var coverOffsetX: Double = 0
+        var coverOffsetY: Double = 0
     }
     var appName: String = "C Music"
 }

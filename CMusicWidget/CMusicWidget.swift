@@ -158,6 +158,9 @@ struct LockScreenView: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height)
+                            .scaleEffect(min(4, max(1, state.coverScale)))
+                            .offset(x: state.coverOffsetX * geo.size.width,
+                                    y: state.coverOffsetY * geo.size.height)
                             .clipped()
                         // 暗色遮罩：照片保留可见，歌名/歌词/进度/按钮压在上面也读得清
                         LinearGradient(
