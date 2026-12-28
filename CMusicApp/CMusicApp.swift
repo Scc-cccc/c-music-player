@@ -862,6 +862,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
     private var coverFileId = ""
     private var lastSentLyric = "\u{1}"
     private var lyricCache: [String: [LyricLine]] = [:]
+    private var lyricCacheAt: [String: Date] = [:]
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
@@ -2967,17 +2968,26 @@ final class BackgroundTaskBox: @unchecked Sendable {
         updateCalibTarget(snap: true, atPlayhead: 0)
         lastCalibCheckAt = .distantPast
         guard let cur = song else { setLyricBase([]); lyricMsg = ""; return }
-        if let cached = lyricCache[cur.id] {
+        // 完整歌词缓存整场会话；空/残缺只缓存 10 分钟——以前残缺结果
+        // 一进缓存就定版，网络抖动或接口临时给半首，整场都显示不完整
+        if let cached = lyricCache[cur.id],
+           LyricsAPI.isComplete(cached, durationSec: cur.durationSec)
+            || Date().timeIntervalSince(lyricCacheAt[cur.id] ?? .distantPast) < 600 {
             setLyricBase(cached)
             lyricMsg = cached.isEmpty ? "暂无歌词" : ""
             syncLiveActivity()
             return
         }
-        setLyricBase([]); lyricMsg = "歌词加载中…"
+        let stale = lyricCache[cur.id] ?? []
+        setLyricBase(stale); lyricMsg = stale.isEmpty ? "歌词加载中…" : ""
         let targetId = cur.id
         Task {
-            let lines = await LyricsAPI.fetch(cur, sources: sources)
+            let fetched = await LyricsAPI.fetch(cur, sources: sources)
+            // 重抓只换更全的一份，不把已有的换成更差的
+            let lines = LyricsAPI.completeness(fetched, durationSec: cur.durationSec)
+                >= LyricsAPI.completeness(stale, durationSec: cur.durationSec) ? fetched : stale
             self.lyricCache[targetId] = lines
+            self.lyricCacheAt[targetId] = Date()
             guard self.song?.id == targetId else { return }
             self.setLyricBase(lines)
             self.lyricMsg = lines.isEmpty ? "暂无歌词" : ""
@@ -4144,8 +4154,9 @@ struct PickedMovie: Transferable {
 
 // 所有弹窗/sheet 统一的右上角向下收起按钮：点按 dismiss，不用下滑关闭。
 // 挂在每个 .sheet 的出口内容上，sheet 内推入的子页（歌单详情、歌手曲目）
-// 也一直可见，点按收起整个 sheet。位置在导航栏工具行下方、右上角，
-// 不遮挡各页已有的右上角工具按钮（待放的排序/清空、歌单的刷新等）。
+// 也一直可见，点按收起整个 sheet。位置在导航栏+大标题下方、右上角：
+// 原来 top 50 正压在工具行上，和「我的歌单」刷新（及待放排序/清空）
+// 重叠；下移到 112 错开整行，各页右上角按钮都不遮挡。
 struct SheetDismissChevron: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     func body(content: Content) -> some View {
@@ -4165,7 +4176,7 @@ struct SheetDismissChevron: ViewModifier {
             }
             .buttonStyle(MomentsPressStyle(scale: 0.88))
             .accessibilityLabel("收起")
-            .padding(.top, 50)
+            .padding(.top, 112)
             .padding(.trailing, 16)
         }
     }
@@ -4357,23 +4368,63 @@ struct LyricColorPreset: Identifiable {
 // [offset:] 全局偏移按 LRC 约定应用：正数 = 歌词提前显示（时间戳减 offset），
 // 以前直接忽略，带 offset 的歌词整首稳定错位。
 enum LyricsAPI {
-    static func parseAny(_ text: String) -> [LyricLine] {
-        if text.isEmpty { return [] }
+    static func parseAny(_ rawText: String) -> [LyricLine] {
+        if rawText.isEmpty { return [] }
+        // QQ 等接口偶尔把换行/引号编码成 HTML 实体，不解码整首会挤成一行或丢行
+        var text = rawText
+        for (entity, ch) in [("&#10;", "\n"), ("&#x0a;", "\n"), ("&#x0A;", "\n"),
+                             ("&apos;", "'"), ("&#39;", "'"), ("&quot;", "\""),
+                             ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
+            text = text.replacingOccurrences(of: entity, with: ch)
+        }
         // 逐字格式行首是 [startMs,durMs] 或 yrc 的 JSON 署名行，普通 LRC 是 [mm:ss.xx]
+        var detectedWordTimed = false
         for raw in text.components(separatedBy: "\n").prefix(80) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.hasPrefix("{"), line.contains("\"c\"") { return parseWordTimed(text) }
+            if line.hasPrefix("{"), line.contains("\"c\"") { detectedWordTimed = true; break }
             guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
             let tag = String(line[line.index(after: line.startIndex)..<close])
             let parts = tag.split(separator: ",")
             if parts.count == 2,
                Double(parts[0].trimmingCharacters(in: .whitespaces)) != nil,
                Double(parts[1].trimmingCharacters(in: .whitespaces)) != nil {
-                return parseWordTimed(text)
+                detectedWordTimed = true; break
             }
-            if parseTimestamp(tag) != nil { return parseLRC(text) }
+            if parseTimestamp(tag) != nil { break }
         }
-        return parseLRC(text)
+        // 混合格式（前段 LRC、后段逐字，或反之）只按首行格式解析会丢掉另一半：
+        // 两种都解析，取正文行数多的；行数接近时用首行判定格式（逐字带字时间）
+        let wordLines = parseWordTimed(text)
+        let lrcLines = parseLRC(text)
+        let wordBody = bodyLineCount(wordLines)
+        let lrcBody = bodyLineCount(lrcLines)
+        if detectedWordTimed {
+            return lrcBody > wordBody + 2 ? mergedLines(wordLines, lrcLines) : wordLines
+        }
+        return wordBody > lrcBody + 2 ? mergedLines(lrcLines, wordLines) : lrcLines
+    }
+
+    // 两份同曲歌词合并补缺：以正文多的为底，另一份里底稿没有的句子补进来
+    // （同文案在 ±1.5 秒内视为同一句，不重复；逐字行优先保留字时间）。
+    // yrc/qrc 逐字版常缺句、lrc 版更全，反之亦然，只取一份就会显示不完整。
+    static func mergedLines(_ a: [LyricLine], _ b: [LyricLine]) -> [LyricLine] {
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        var out = bodyLineCount(a) >= bodyLineCount(b) ? a : b
+        let extra = bodyLineCount(a) >= bodyLineCount(b) ? b : a
+        func norm(_ s: String) -> String {
+            s.lowercased().filter { !$0.isWhitespace && !"，。,.、；;：:！!？?·…—-「」『』()（）[]【】\"'".contains($0) }
+        }
+        for line in extra {
+            let key = norm(line.text)
+            if key.isEmpty { continue }
+            if let idx = out.firstIndex(where: { norm($0.text) == key && abs($0.time - line.time) <= 1.5 }) {
+                if out[idx].words.isEmpty, !line.words.isEmpty { out[idx] = line }
+                continue
+            }
+            out.append(line)
+        }
+        return finalize(out)
     }
 
     // 时间戳标签：[mm:ss] / [mm:ss.x 厘秒] / [mm:ss.xx] / [mm:ss.xxx 毫秒] /
@@ -4429,7 +4480,20 @@ enum LyricsAPI {
                 }
                 rest = String(rest[rest.index(after: close)...])
             }
-            if times.isEmpty { continue }
+            if times.isEmpty {
+                // 无时间戳的续行（换行折断的下半句/无戳翻译行/[合唱] 类段落标记）：
+                // 以前整行丢弃，很多歌因此缺句。拼回上一句正文，不丢字；
+                // 首句之前的无戳行多是标题信息，仍丢弃。
+                let cont = rest.trimmingCharacters(in: .whitespaces)
+                if !cont.isEmpty, !rawLines.isEmpty,
+                   !cont.hasPrefix("[") || cont.contains("]") {
+                    let plain = parseEnhancedWords(cont, lineTime: rawLines[rawLines.count - 1].time).text
+                    if !plain.isEmpty, !rawLines[rawLines.count - 1].text.contains(plain) {
+                        rawLines[rawLines.count - 1].text += " " + plain
+                    }
+                }
+                continue
+            }
             let parsed = parseEnhancedWords(rest, lineTime: times[0])
             if parsed.text.trimmingCharacters(in: .whitespaces).isEmpty {
                 // 空行时间戳 = 上一句唱完/间奏开始，留作句尾标记
@@ -4501,7 +4565,13 @@ enum LyricsAPI {
                 }
                 continue
             }
-            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else {
+                // 无戳续行拼回上一句，不整行丢弃（同 parseLRC）
+                if !rawLines.isEmpty, !rawLines[rawLines.count - 1].text.contains(line) {
+                    rawLines[rawLines.count - 1].text += " " + line
+                }
+                continue
+            }
             let tag = String(line[line.index(after: line.startIndex)..<close])
             let rest = String(line[line.index(after: close)...])
             let tagParts = tag.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -4509,6 +4579,15 @@ enum LyricsAPI {
                 if tag.lowercased().hasPrefix("offset:") {
                     let value = String(tag.dropFirst("offset:".count)).trimmingCharacters(in: .whitespaces)
                     if let ms = Double(value) { offsetMs = min(30000, max(-30000, ms)) }
+                } else if let t = parseTimestamp(tag) {
+                    // 混合格式里的普通 LRC 行：以前在逐字解析里整行丢弃
+                    let parsed = parseEnhancedWords(rest, lineTime: t)
+                    if parsed.text.trimmingCharacters(in: .whitespaces).isEmpty {
+                        markers.append(t)
+                    } else {
+                        rawLines.append(LyricLine(id: rawLines.count, time: t, text: parsed.text,
+                                                  end: parsed.words.last?.end ?? 0, words: parsed.words))
+                    }
                 }
                 continue
             }
@@ -4759,6 +4838,29 @@ enum LyricsAPI {
     // 有正文才算有歌词：空、或只有制作信息（credits-only）都不算，要换源补抓
     static func usable(_ lines: [LyricLine]) -> Bool { bodyLineCount(lines) >= 2 }
 
+    // 完整度：正文行数 + 覆盖到歌曲时长的比例。以前 usable（≥2 行）就直接
+    // 返回本平台歌词，接口给半首/预览版也照单全收——「很多歌不完整」主因。
+    static func completeness(_ lines: [LyricLine], durationSec: Double) -> Double {
+        let body = lines.filter { !isCreditLine($0.text) }
+        if body.isEmpty { return 0 }
+        var score = Double(body.count)
+        if durationSec > 30, let last = body.map({ $0.time }).max() {
+            score += min(1, last / durationSec) * 20
+            if last < durationSec * 0.6 { score -= 15 }
+        }
+        return score
+    }
+    static func isComplete(_ lines: [LyricLine], durationSec: Double) -> Bool {
+        let body = bodyLineCount(lines)
+        if body < 2 { return false }
+        guard durationSec > 30, let last = lines.filter({ !isCreditLine($0.text) })
+            .map({ $0.time }).max() else { return body >= 4 }
+        // 最后一句不到时长 60%，或正文密度低到平均 15 秒一句（正常 3-6 秒），
+        // 判定残缺，要去其他平台补抓比对。尾奏长的歌可能误判，只多查几家，
+        // 最后仍取完整度最高的一份，不会把已有的换成更差的。
+        return last >= durationSec * 0.6 && Double(body) >= durationSec / 15
+    }
+
     // 歌词获取总入口：先本平台；为空或只有制作信息时按网易云/QQ/酷狗/汽水
     // 顺序用歌名+歌手搜索其他平台（时长接近优先，三重校验防串歌），再试
     // 音源脚本的 lyric 能力；都拿不到返回空（界面显示「暂无歌词」，
@@ -4766,26 +4868,36 @@ enum LyricsAPI {
     // 信息保留在开头。
     static func fetch(_ song: Song, sources: [String] = []) async -> [LyricLine] {
         let own = await fetchOwn(song)
-        if usable(own) { return own }
+        if usable(own), isComplete(own, durationSec: song.durationSec) { return own }
         let ownCredits = own.filter { isCreditLine($0.text) }
         func merged(_ lines: [LyricLine]) -> [LyricLine] {
             if ownCredits.isEmpty || bodyLineCount(lines) != lines.count { return lines }
             return finalize(ownCredits + lines)
         }
+        // 本平台为空/只有署名/残缺（半首）都进补抓；候选不再先到先得，
+        // 全部比完整度取最全的，完整的一出现就停，不多等
+        var best = own
+        var bestScore = completeness(own, durationSec: song.durationSec)
+        func consider(_ lines: [LyricLine]) -> Bool {
+            guard usable(lines), fitsDuration(lines, song) else { return false }
+            let score = completeness(lines, durationSec: song.durationSec)
+            if score > bestScore {
+                best = merged(lines); bestScore = score
+            }
+            return isComplete(best, durationSec: song.durationSec)
+        }
         for plat in ["wy", "tx", "kg", "qs"] {
             for cand in await searchMatches(plat, song).prefix(2) {
                 if cand.source == song.source, cand.rawId == song.rawId, !song.rawId.isEmpty { continue }
-                let lines = await fetchOwn(cand)
-                if usable(lines), fitsDuration(lines, song) { return merged(lines) }
+                if consider(await fetchOwn(cand)) { return best }
             }
         }
         if !sources.isEmpty,
            let text = await SourceEngine.shared.fetchLyric(song: song, sources: sources) {
-            let lines = parseAny(text)
-            if usable(lines), fitsDuration(lines, song) { return merged(lines) }
+            _ = consider(parseAny(text))
         }
-        // 都补不到：本平台至少有一句正文就显示它，只有制作信息就显示暂无歌词
-        return bodyLineCount(own) >= 1 ? own : []
+        // 都补不到更全的：本平台至少有一句正文就显示它，只有制作信息就显示暂无歌词
+        return bodyLineCount(best) >= 1 ? best : []
     }
 
     // 补抓歌词的时长合理性：最后一句时刻不能明显超出本曲时长，也不能
@@ -4949,27 +5061,29 @@ enum LyricsAPI {
         do {
             switch song.source {
             case "wy":
-                // 新接口先要逐字 yrc，拿不到退回同接口 lrc，再不行走旧接口
+                // yrc 逐字与 lrc 两份都解析合并补缺：逐字版常缺句，只取
+                // 一份就显示不完整。合并后仍残缺再走旧接口补一份比对
+                var lines: [LyricLine] = []
                 if let obj = try? await PlatformAPI.http(
                     "https://music.163.com/api/song/lyric/v1?id=\(song.rawId)&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1",
                     cookie: cookie, referer: "https://music.163.com/") {
-                    let wordLines = parseAny(PlatformAPI.str((obj["yrc"] as? [String: Any])?["lyric"]))
-                    if !wordLines.isEmpty { return wordLines }
-                    let lrcLines = parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"]))
-                    if !lrcLines.isEmpty { return lrcLines }
+                    lines = mergedLines(
+                        parseAny(PlatformAPI.str((obj["yrc"] as? [String: Any])?["lyric"])),
+                        parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"])))
                 }
-                let obj = try await PlatformAPI.http("https://music.163.com/api/song/lyric?id=\(song.rawId)&lv=1&kv=1&tv=-1",
-                                                     cookie: cookie, referer: "https://music.163.com/")
-                return parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"]))
+                if isComplete(lines, durationSec: song.durationSec) { return lines }
+                if let obj = try? await PlatformAPI.http(
+                    "https://music.163.com/api/song/lyric?id=\(song.rawId)&lv=1&kv=1&tv=-1",
+                    cookie: cookie, referer: "https://music.163.com/") {
+                    lines = mergedLines(lines, parseAny(PlatformAPI.str((obj["lrc"] as? [String: Any])?["lyric"])))
+                }
+                return lines
             case "tx":
                 let obj = try await PlatformAPI.http("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(song.rawId)&format=json&nobase64=1&g_tk=5381",
                                                      cookie: cookie, referer: "https://y.qq.com/")
-                // 有逐字 qrc 就用逐字，否则普通 lrc（parseAny 自动识别）
-                for key in ["qrc", "lyric"] {
-                    let lines = parseAny(PlatformAPI.str(obj[key]))
-                    if !lines.isEmpty { return lines }
-                }
-                return []
+                // qrc 逐字与 lyric 两份合并补缺，不再有逐字就丢普通版
+                return mergedLines(parseAny(PlatformAPI.str(obj["qrc"])),
+                                   parseAny(PlatformAPI.str(obj["lyric"])))
             case "kg":
                 let kw = PlatformAPI.q("\(song.artist) - \(song.title)")
                 let ms = Int(song.durationSec * 1000)
@@ -4996,11 +5110,9 @@ enum LyricsAPI {
                 let obj = try await PlatformAPI.sodaHTTP("/luna/pc/track/lyric", [("track_id", song.rawId)], cookie)
                 var text = PlatformAPI.str(obj["lyric"])
                 if text.isEmpty { text = PlatformAPI.str((obj["lyric_info"] as? [String: Any])?["lyric"]) }
-                if !text.isEmpty {
-                    let lines = parseAny(text)
-                    if !lines.isEmpty { return lines }
-                }
-                return parseSodaSentences(obj, durationSec: song.durationSec)
+                // 文本版与 sentences 版合并补缺，哪份残缺都不直接定版
+                return mergedLines(parseAny(text),
+                                   parseSodaSentences(obj, durationSec: song.durationSec))
             default:
                 return []
             }
@@ -5125,6 +5237,9 @@ struct LyricsView: View {
                                     .blur(radius: line.id == cur ? 0 : 0.8)
                                     .shadow(color: line.id == cur ? .white.opacity(0.6) : .clear, radius: 8)
                                     .multilineTextAlignment(.leading)
+                                    // 长句完整换行显示，不截断成一行省略
+                                    .lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.vertical, 2)
                                     .contentShape(Rectangle())
@@ -5133,7 +5248,9 @@ struct LyricsView: View {
                                 .id(line.id)
                             }
                         }
-                        .padding(.vertical, expanded ? 160 : 56)
+                        // 上下留白够首/末句滚到中间完整显示（末句以前贴底被渐变罩淡掉）
+                        .padding(.top, expanded ? 160 : 64)
+                        .padding(.bottom, expanded ? 200 : 96)
                     }
                     .frame(height: boxHeight)
                     .mask(LinearGradient(colors: [.clear, .black, .black, .clear],
