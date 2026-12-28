@@ -29,7 +29,7 @@ struct CoverView: View {
     }
     var body: some View {
         Group {
-            if let ui = customImage ?? (size >= 80 ? fileImage : nil) {
+            if let ui = customImage ?? (size >= 64 ? fileImage : nil) {
                 Image(uiImage: ui).resizable().scaledToFill()
             } else if let data = state.coverData, let ui = UIImage(data: data) {
                 // 自定义封面时 coverData 内嵌的是自定义小图（共享文件读不到的兜底）
@@ -112,29 +112,29 @@ struct ControlsView: View {
 struct LockScreenView: View {
     var state: CMusicActivityAttributes.ContentState
     var body: some View {
-        // 大封面为主：左侧 112 大图，右侧歌名/歌手/歌词，下方进度+控制
-        VStack(spacing: 8) {
-            HStack(spacing: 14) {
-                CoverView(state: state, size: 112)
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(state.title).font(.title3.bold()).lineLimit(2)
+        // 适配 Live Activity 高度：封面 72 + 紧凑间距，总高约 140，避免上下裁切
+        VStack(spacing: 6) {
+            HStack(spacing: 12) {
+                CoverView(state: state, size: 72)
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(state.title).font(.headline.bold()).lineLimit(1)
                     Text(state.album.isEmpty ? state.artist : "\(state.artist) · \(state.album)")
-                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     if !state.lyric.isEmpty {
-                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                        Text(state.lyric).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                             .contentTransition(.opacity)
                             .animation(.easeInOut(duration: 0.25), value: state.lyric)
                     }
-                    Spacer(minLength: 0)
                 }
                 Spacer(minLength: 0)
             }
-            .frame(height: 112)
+            .frame(height: 72)
             ProgressLine(state: state)
-            ControlsView(state: state, big: 34)
+            ControlsView(state: state, big: 28)
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .activityBackgroundTint(widgetHex(state.colors.first ?? "312E81").opacity(0.55))
         .activitySystemActionForegroundColor(.white)
     }
