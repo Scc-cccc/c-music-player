@@ -863,6 +863,10 @@ final class BackgroundTaskBox: @unchecked Sendable {
     private var lastSentLyric = "\u{1}"
     private var lyricCache: [String: [LyricLine]] = [:]
     private var lyricCacheAt: [String: Date] = [:]
+    // 歌词抓取代次：快速切歌 A→B→A 时旧 A 的迟到结果不能覆盖新 A，
+    // 只比 song.id 挡不住这种同 id 竞态
+    private var lyricFetchGeneration = 0
+    private var lyricFetchTask: Task<Void, Never>?
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favs") ?? [])
     @Published var favSongs: [Song] = Player.loadFavSongs()
     @Published var sources: [String] = UserDefaults.standard.stringArray(forKey: "sources") ?? []
@@ -1083,6 +1087,8 @@ final class BackgroundTaskBox: @unchecked Sendable {
         // 远程命令启动就注册：只在 start() 里注册的话，暂停后进程被
         // 系统回收/重启时锁屏磁贴点了没人接（Now Playing 还挂着）
         setupRemoteCommands()
+        // 清掉旧版遗留的系统 Now Playing 元数据，启动即只剩蓝色卡
+        updateNowPlaying()
         // 上一进程被杀（划掉后台）时灵动岛活动不会自己结束，staleDate
         // 之前是 nil，残留能挂几个小时。新进程启动时还没选歌，系统里
         // 已有的活动必然是上一进程的残留，全部结束；桌面歌词快照一并清。
@@ -1949,29 +1955,16 @@ final class BackgroundTaskBox: @unchecked Sendable {
             if preloadingSongId == targetId { preloadingSongId = "" }
         }
     }
-    // 锁屏/控制中心 Now Playing + 远程控制：后台切歌后系统界面跟上，
-    // 也让系统认这是正在播放的音频 App（后台不被挂起的前提之一）
+    // 只留蓝色 Live Activity：不再发布系统 Now Playing 元数据，
+    // 锁屏系统播放卡和系统灵动岛媒体显示随之消失，不与蓝色卡重复。
+    // 远程命令 handler 仍注册保留（setupRemoteCommands 不动）：
+    // 但没有元数据时系统可能不把本 App 当 Now Playing 应用，
+    // 耳机/车载等远程命令是否送达不保证；锁屏控制走蓝色卡的
+    // LiveActivityIntent。playbackState 仍同步播放/暂停状态。
     private func updateNowPlaying() {
-        guard let cur = song else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            MPNowPlayingInfoCenter.default().playbackState = .stopped
-            return
-        }
-        // playbackState 和 rate 一起给：只给 rate 时系统磁贴的播放/暂停
-        // 状态判定不稳，暂停后磁贴还显示在播、点播放被当成暂停处理
-        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: cur.title,
-            MPMediaItemPropertyArtist: cur.artist,
-            MPMediaItemPropertyAlbumTitle: cur.album,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: playhead,
-            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
-        ]
-        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        if let img = coverThumb, let ui = UIImage(data: img) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: ui.size) { _ in ui }
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState =
+            song == nil ? .stopped : (playing ? .playing : .paused)
     }
     private var remoteCommandsSet = false
     // 远程命令 handler 是同步返回的：必须在返回前同步 beginBackgroundTask
@@ -2967,22 +2960,31 @@ final class BackgroundTaskBox: @unchecked Sendable {
         // 切歌：校准偏移直接切到这首已存的值（没存过为 0，播放中自动测）
         updateCalibTarget(snap: true, atPlayhead: 0)
         lastCalibCheckAt = .distantPast
+        lyricFetchGeneration += 1
+        let generation = lyricFetchGeneration
+        lyricFetchTask?.cancel(); lyricFetchTask = nil
         guard let cur = song else { setLyricBase([]); lyricMsg = ""; return }
-        // 完整歌词缓存整场会话；空/残缺只缓存 10 分钟——以前残缺结果
-        // 一进缓存就定版，网络抖动或接口临时给半首，整场都显示不完整
-        if let cached = lyricCache[cur.id],
-           LyricsAPI.isComplete(cached, durationSec: cur.durationSec)
-            || Date().timeIntervalSince(lyricCacheAt[cur.id] ?? .distantPast) < 600 {
-            setLyricBase(cached)
-            lyricMsg = cached.isEmpty ? "暂无歌词" : ""
-            syncLiveActivity()
-            return
+        // 负缓存分级：完整歌词缓存整场会话；残缺 10 分钟；空结果只 60 秒
+        // （网络抖动/接口临时空返回不能把「暂无歌词」钉死一整场）
+        if let cached = lyricCache[cur.id] {
+            let age = Date().timeIntervalSince(lyricCacheAt[cur.id] ?? .distantPast)
+            let ttl: Double = LyricsAPI.isComplete(cached, durationSec: cur.durationSec)
+                ? .infinity : (cached.isEmpty ? 60 : 600)
+            if age < ttl {
+                setLyricBase(cached)
+                lyricMsg = cached.isEmpty ? "暂无歌词" : ""
+                syncLiveActivity()
+                return
+            }
         }
         let stale = lyricCache[cur.id] ?? []
         setLyricBase(stale); lyricMsg = stale.isEmpty ? "歌词加载中…" : ""
         let targetId = cur.id
-        Task {
-            let fetched = await LyricsAPI.fetch(cur, sources: sources)
+        let fetchSources = sources
+        lyricFetchTask = Task { [weak self] in
+            let fetched = await LyricsAPI.fetch(cur, sources: fetchSources)
+            guard let self = self, !Task.isCancelled,
+                  self.lyricFetchGeneration == generation else { return }
             // 重抓只换更全的一份，不把已有的换成更差的
             let lines = LyricsAPI.completeness(fetched, durationSec: cur.durationSec)
                 >= LyricsAPI.completeness(stale, durationSec: cur.durationSec) ? fetched : stale
@@ -4368,15 +4370,57 @@ struct LyricColorPreset: Identifiable {
 // [offset:] 全局偏移按 LRC 约定应用：正数 = 歌词提前显示（时间戳减 offset），
 // 以前直接忽略，带 offset 的歌词整首稳定错位。
 enum LyricsAPI {
-    static func parseAny(_ rawText: String) -> [LyricLine] {
-        if rawText.isEmpty { return [] }
-        // QQ 等接口偶尔把换行/引号编码成 HTML 实体，不解码整首会挤成一行或丢行
-        var text = rawText
+    // 原始字节解码：接口/音源偶尔回 GB18030、Shift-JIS 或 UTF-16，
+    // 只按 UTF-8 解会整份变空字符串（表现为整首无歌词）。UTF-8 能
+    // 严格解出就用它，失败再按候选编码试，取替换符最少的一份。
+    static func decodeTextData(_ data: Data) -> String {
+        if data.isEmpty { return "" }
+        let bytes = [UInt8](data.prefix(3))
+        if bytes.starts(with: [0xFF, 0xFE]) || bytes.starts(with: [0xFE, 0xFF]),
+           let t = String(data: data, encoding: .utf16) { return t }
+        if let t = String(data: data, encoding: .utf8) { return t }
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        var best = ""
+        var bestBad = Int.max
+        for enc in [gb, .shiftJIS, .utf16] {
+            guard let t = String(data: data, encoding: enc), !t.isEmpty else { continue }
+            let bad = t.filter { $0 == "\u{FFFD}" }.count
+            if bad < bestBad { best = t; bestBad = bad }
+        }
+        return best
+    }
+
+    // 文本归一化：BOM/零宽字符会让行首 [ 判定失效；\r、U+2028/2029
+    // 换行不归一会把整首挤成一行；全角括号/冒号的标签也要认。
+    static func normalizedLyricText(_ raw: String) -> String {
+        var text = raw
+        for ch in ["\u{FEFF}", "\u{200B}", "\u{200C}", "\u{200D}"] {
+            text = text.replacingOccurrences(of: ch, with: "")
+        }
         for (entity, ch) in [("&#10;", "\n"), ("&#x0a;", "\n"), ("&#x0A;", "\n"),
+                             ("&#13;", "\n"), ("&#x0d;", "\n"), ("&#x0D;", "\n"),
                              ("&apos;", "'"), ("&#39;", "'"), ("&quot;", "\""),
                              ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
             text = text.replacingOccurrences(of: entity, with: ch)
         }
+        text = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
+            .replacingOccurrences(of: "【", with: "[")
+            .replacingOccurrences(of: "】", with: "]")
+        // 接口把换行转义成字面 \n 且全文无真换行时展开（有真换行不动，
+        // 免得误伤正文里的反斜杠）
+        if !text.contains("\n"), text.contains("\\n") {
+            text = text.replacingOccurrences(of: "\\n", with: "\n")
+        }
+        return text
+    }
+
+    static func parseAny(_ rawText: String) -> [LyricLine] {
+        if rawText.isEmpty { return [] }
+        let text = normalizedLyricText(rawText)
         // 逐字格式行首是 [startMs,durMs] 或 yrc 的 JSON 署名行，普通 LRC 是 [mm:ss.xx]
         var detectedWordTimed = false
         for raw in text.components(separatedBy: "\n").prefix(80) {
@@ -4430,7 +4474,20 @@ enum LyricsAPI {
     // 时间戳标签：[mm:ss] / [mm:ss.x 厘秒] / [mm:ss.xx] / [mm:ss.xxx 毫秒] /
     // [mm:ss:xx] 老格式 / [hh:mm:ss.xx]，小数位按十进制读，精度不丢
     static func parseTimestamp(_ tag: String) -> Double? {
-        let parts = tag.trimmingCharacters(in: .whitespaces).split(separator: ":").map(String.init)
+        // 全角冒号/逗号小数点/标签内空格都认；负时间戳夹到 0 不整行丢弃
+        var cleaned = tag.replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+        if cleaned.hasPrefix("-") {
+            return parseTimestamp(String(cleaned.dropFirst())).map { _ in 0 }
+        }
+        if cleaned.hasPrefix("+") { cleaned = String(cleaned.dropFirst()) }
+        // [mm:ss,xx] 逗号作小数点（不能无条件换，逐字标签靠逗号分段，
+        // 但那种标签不会进到这里）
+        if cleaned.contains(","), !cleaned.contains(".") {
+            cleaned = cleaned.replacingOccurrences(of: ",", with: ".")
+        }
+        let parts = cleaned.split(separator: ":").map(String.init)
         if parts.count == 1 {
             guard let sec = Double(parts[0]), sec >= 0, sec < 7200 else { return nil }
             return sec
@@ -4453,27 +4510,44 @@ enum LyricsAPI {
         return nil
     }
 
+    // [offset:] 值：标准为毫秒，可带正负号；偶见 +500ms / -0.5s 后缀
+    static func parseOffsetMs(_ raw: String) -> Double? {
+        var v = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        var factor: Double = 1
+        if v.hasSuffix("ms") { v = String(v.dropLast(2)) }
+        else if v.hasSuffix("s") { v = String(v.dropLast()); factor = 1000 }
+        guard let n = Double(v.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return min(30000, max(-30000, n * factor))
+    }
+
     static func parseLRC(_ text: String) -> [LyricLine] {
         var rawLines: [LyricLine] = []
         var markers: [Double] = []
         var offsetMs: Double = 0
         let metaKeys: Set<String> = ["ti", "ar", "al", "by", "length", "offset", "re", "ve",
-                                     "id", "hash", "sign", "total", "qq", "kana", "language"]
+                                     "id", "hash", "sign", "total", "qq", "kana", "language",
+                                     "au", "editor", "created", "encoding", "tool", "version"]
         for raw in text.components(separatedBy: "\n") {
             var rest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             var times: [Double] = []
-            while rest.hasPrefix("[") {
+            while true {
+                // [00:12][00:45] 与 [00:12] [00:45] 两种多时间戳都展开
+                let trimmed = String(rest.drop(while: { $0 == " " || $0 == "\t" }))
+                if trimmed.hasPrefix("[") { rest = trimmed } else { break }
                 guard let close = rest.firstIndex(of: "]") else { break }
                 let tag = String(rest[rest.index(after: rest.startIndex)..<close])
                 let lower = tag.lowercased()
                 if lower.hasPrefix("offset:") {
                     let value = String(tag.dropFirst("offset:".count)).trimmingCharacters(in: .whitespaces)
-                    if let ms = Double(value) { offsetMs = min(30000, max(-30000, ms)) }
+                    if let ms = parseOffsetMs(value) { offsetMs = ms }
                 } else if let t = parseTimestamp(tag) {
                     times.append(t)
                 } else if let colon = tag.firstIndex(of: ":"),
-                          metaKeys.contains(String(tag[..<colon]).lowercased()) {
-                    // 元数据标签，跳过
+                          metaKeys.contains(String(tag[..<colon]).lowercased())
+                            || (tag[..<colon].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+                                && !tag[..<colon].isEmpty && times.isEmpty) {
+                    // 元数据标签（含未知 ASCII 键名），跳过；中文 [合唱] 类
+                    // 正文标记不走这里，仍留作正文
                 } else {
                     // 不是时间/元数据标签（如歌词正文的 [合唱]），留作正文
                     break
@@ -4578,15 +4652,15 @@ enum LyricsAPI {
             guard tagParts.count == 2, let startMs = Double(tagParts[0]), let durMs = Double(tagParts[1]) else {
                 if tag.lowercased().hasPrefix("offset:") {
                     let value = String(tag.dropFirst("offset:".count)).trimmingCharacters(in: .whitespaces)
-                    if let ms = Double(value) { offsetMs = min(30000, max(-30000, ms)) }
-                } else if let t = parseTimestamp(tag) {
-                    // 混合格式里的普通 LRC 行：以前在逐字解析里整行丢弃
-                    let parsed = parseEnhancedWords(rest, lineTime: t)
-                    if parsed.text.trimmingCharacters(in: .whitespaces).isEmpty {
-                        markers.append(t)
+                    if let ms = parseOffsetMs(value) { offsetMs = ms }
+                } else if parseTimestamp(tag) != nil {
+                    // 混合格式里的普通 LRC 行：整行交 parseLRC，多时间戳
+                    // 一并展开（以前只认第一个标签，第二个混进正文）
+                    let parsedLines = parseLRC(line)
+                    if parsedLines.isEmpty {
+                        if let t = parseTimestamp(tag) { markers.append(t) }
                     } else {
-                        rawLines.append(LyricLine(id: rawLines.count, time: t, text: parsed.text,
-                                                  end: parsed.words.last?.end ?? 0, words: parsed.words))
+                        rawLines.append(contentsOf: parsedLines)
                     }
                 }
                 continue
@@ -5091,7 +5165,7 @@ enum LyricsAPI {
                 guard let u = URL(string: url) else { return [] }
                 var req = URLRequest(url: u); req.timeoutInterval = 12
                 let (data, _) = try await URLSession.shared.data(for: req)
-                var text = String(data: data, encoding: .utf8) ?? ""
+                var text = decodeTextData(data)
                 // 偶尔返回 JSON 包裹（content 可能是歌词原文或 base64）
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -5099,9 +5173,9 @@ enum LyricsAPI {
                     if !content.isEmpty {
                         text = content
                         if parseAny(text).isEmpty,
-                           let decoded = Data(base64Encoded: content),
-                           let decodedText = String(data: decoded, encoding: .utf8) {
-                            text = decodedText
+                           let decoded = Data(base64Encoded: content) {
+                            let decodedText = decodeTextData(decoded)
+                            if !decodedText.isEmpty { text = decodedText }
                         }
                     }
                 }
@@ -6452,10 +6526,46 @@ struct SettingsView: View {
     @State private var bgThumb: UIImage?
     @State private var latency: [String: String] = [:]
     @State private var latencyBusy: Set<String> = []
+    // 每组设置单独收起/展开，默认全部收起；可同时展开多组，互不影响
+    @State private var expandedSections: Set<String> = []
+    @ViewBuilder
+    func collapsibleSection<Content: View>(_ title: String,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        let expanded = expandedSections.contains(title)
+        Section {
+            if expanded {
+                content()
+            }
+        } header: {
+            Button {
+                Haptics.tap()
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    if expanded { expandedSections.remove(title) }
+                    else { expandedSections.insert(title) }
+                }
+            } label: {
+                HStack {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 0 : -90))
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .textCase(nil)
+            .accessibilityLabel("\(title)，\(expanded ? "已展开，点按收起" : "已收起，点按展开")")
+        }
+    }
     var body: some View {
         NavigationStack{
             Form{
-                Section("音源"){
+                collapsibleSection("音源"){
                     TextField("音源链接（.js 脚本地址）",text:$link).autocorrectionDisabled()
                         .textInputAutocapitalization(.never).keyboardType(.URL)
                     Button(busy ? "导入中…" : "从链接导入"){ Task{ await importSource() } }.disabled(busy)
@@ -6492,7 +6602,7 @@ struct SettingsView: View {
                         }.contentShape(Rectangle()).onTapGesture{ editing=EditSource(id:s,entry:s) }
                     }.onDelete{ p.sources.remove(atOffsets:$0); UserDefaults.standard.set(p.sources,forKey:"sources") }
                 }
-                Section("播放"){
+                collapsibleSection("播放"){
                     MomentsToggleRow(title: "允许和其他应用同时播放", isOn: $p.mixWithOthers)
                         .onChange(of: p.mixWithOthers) { _, _ in p.applyMixWithOthers() }
                     Text("开着时 C Music 和其他应用的声音一起播，互不打断；关掉时播放会暂停其他应用。切换立即生效。")
@@ -6549,7 +6659,7 @@ struct SettingsView: View {
                     Text("退出 App 后在灵动岛和锁屏显示实时歌词（长按灵动岛展开看当前句）。iOS 不允许第三方 App 在其他 App 上方悬浮窗，灵动岛/锁屏就是系统给的悬浮位置。关掉后灵动岛/锁屏只显示歌名歌手和播放按钮。需要在系统设置里允许 C Music 的实时活动。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("歌词") {
+                collapsibleSection("歌词") {
                     Text("进度颜色").font(.subheadline)
                     HStack(spacing: 10) {
                         ForEach(Player.lyricColorPresets) { preset in
@@ -6608,7 +6718,7 @@ struct SettingsView: View {
                     Text("播放时自动听人声进入的时机，和歌词句首对齐测出偏移，每首歌单独记住，下次播放直接用；测出后还要隔一段时间复测一致才应用，测不出可信偏移就不校准，不会乱调；旧版本存的校准已全部清掉重测。觉得不准就点「重新校准当前歌曲」，清掉记录后听到的部分重新测。关掉后不校准、也不应用已存的校准。点歌词跳转、灵动岛和小组件都按校准后的时刻走。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("自定义背景"){
+                collapsibleSection("自定义背景"){
                     HStack{
                         Text("当前背景"); Spacer()
                         Text(p.bgMode == "image" ? "自定义图片" : (p.bgMode == "video" ? "自定义视频" : "默认（封面取色）"))
@@ -6691,7 +6801,7 @@ struct SettingsView: View {
                     Text("选图片或视频铺满主页背景，视频静音循环播放。模糊/亮度滑杆、缩放/位置双指捏合拖动，实时预览，调节会保存，重启保留；换新背景时缩放和位置自动重置，模糊和亮度保留。恢复默认后回到随封面变色的背景。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("歌曲缓存"){
+                collapsibleSection("歌曲缓存"){
                     MomentsToggleRow(title: "缓存播放过的歌曲", isOn: $cache.enabled)
                         .onChange(of: cache.enabled) { _, _ in cache.applyEnabled() }
                     Picker("缓存上限", selection: $cache.limitMB) {
@@ -6706,7 +6816,7 @@ struct SettingsView: View {
                     Text("下次播同一首直接走本地缓存，不用重新解析。超过上限自动删最久没播的。关掉后不读不写缓存，已缓存文件保留，清理后删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("关于"){
+                collapsibleSection("关于"){
                     HStack{ Text("开发者"); Spacer(); Text("Scc-ccc").foregroundStyle(.secondary) }
                     HStack{ Text("版本"); Spacer(); Text(appVersion).foregroundStyle(.secondary) }
                 }
@@ -7218,7 +7328,7 @@ enum PlatformAPI {
         do { (data, resp) = try await URLSession.shared.data(for: req) }
         catch { throw APIError(msg: "网络失败：\(error.localizedDescription)") }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        var text = String(data: data, encoding: .utf8) ?? ""
+        var text = LyricsAPI.decodeTextData(data)
         if let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a <= b {
             text = String(text[a...b])
         }

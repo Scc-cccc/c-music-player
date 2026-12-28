@@ -10,8 +10,9 @@ import Foundation
 // openAppWhenRun=false + authenticationPolicy=.alwaysAllowed 显式写死：
 // 不打开 App、不额外要求鉴权（默认值不写出来容易被模板/后续改动带偏）。
 // 注意系统硬限制：设备完全未认证（Face ID 没匹配）时，Live Activity
-// 自定义按钮一律不执行（Apple 文档明示，代码绕不过）；那种状态下免解锁
-// 控制走系统 Now Playing 磁贴（MPRemoteCommandCenter，见 CMusicApp.swift）。
+// 自定义按钮一律不执行（Apple 文档明示，代码绕不过）。0.4.6 起按用户
+// 选择去掉系统 Now Playing 磁贴、只留蓝色卡，未认证状态下锁屏按钮
+// 可能要先 Face ID 认证才生效，这是去掉系统卡的取舍。
 struct CMusicPlayPauseIntent: LiveActivityIntent, AudioPlaybackIntent {
     static var title: LocalizedStringResource = "播放/暂停"
     static var description = IntentDescription("播放或暂停当前歌曲")
