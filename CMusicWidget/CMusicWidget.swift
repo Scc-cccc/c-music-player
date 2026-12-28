@@ -15,7 +15,6 @@ struct CoverView: View {
     // 自定义照片封面：版本对上才读，优先于歌曲封面（蓝色卡/灵动岛都用）
     var customImage: UIImage? {
         guard !state.customCoverId.isEmpty,
-              UserDefaults(suiteName: "group.com.az.cmusic.player")?.string(forKey: "customCoverVersion") == state.customCoverId,
               let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
               let data = try? Data(contentsOf: dir.appendingPathComponent("custom-cover.jpg")) else { return nil }
         return UIImage(data: data)
@@ -33,7 +32,12 @@ struct CoverView: View {
             if let ui = customImage ?? (size >= 80 ? fileImage : nil) {
                 Image(uiImage: ui).resizable().scaledToFill()
             } else if let data = state.coverData, let ui = UIImage(data: data) {
-                Image(uiImage: ui).resizable().scaledToFit()
+                // 自定义封面时 coverData 内嵌的是自定义小图（共享文件读不到的兜底）
+                if state.customCoverId.isEmpty {
+                    Image(uiImage: ui).resizable().scaledToFit()
+                } else {
+                    Image(uiImage: ui).resizable().scaledToFill()
+                }
             } else {
                 RoundedRectangle(cornerRadius: size * 0.22)
                     .fill(LinearGradient(colors: (state.colors.isEmpty ? ["7C3AED"] : state.colors).map(widgetHex),

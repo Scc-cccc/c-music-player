@@ -10,6 +10,8 @@ import WidgetKit
 import MediaToolbox
 import MediaPlayer
 import PhotosUI
+import Photos
+import ImageIO
 import UniformTypeIdentifiers
 
 struct Song: Identifiable, Codable, Hashable {
@@ -912,7 +914,10 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 蓝色卡自定义照片封面版本：照片存 App Group custom-cover.jpg，
     // 版本存共享区，widget 按版本读图；非空优先于歌曲封面，清除即恢复
     @Published var customCoverVersion: String =
-        UserDefaults(suiteName: "group.com.az.cmusic.player")?.string(forKey: "customCoverVersion") ?? ""
+        UserDefaults(suiteName: "group.com.az.cmusic.player")?.string(forKey: "customCoverVersion") ?? UserDefaults.standard.string(forKey: "customCoverVersion") ?? ""
+    // 自定义封面小图兜底：自签可能剥掉 App Group，widget 读不到共享文件时
+    // 靠 ContentState.coverData 内嵌这张小图显示，不至于设置了没显示
+    var customCoverThumb: Data? = UserDefaults.standard.data(forKey: "customCoverThumb")
     // 歌词进度颜色（当前句已唱部分染色）：存 hex，设置里预设色 + 自定义取色，保存
     @Published var lyricColorHex: String = UserDefaults.standard.string(forKey: "lyricColorHex") ?? "34D399"
     // 歌词自动校准：播放时听人声能量包络与歌词句首对齐，测出这首歌的
@@ -1142,7 +1147,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
             UserDefaults.standard.set(bgFileName, forKey: "bgFileName")
         }
         // 自定义封面文件丢了就清版本，回歌曲封面，不留坏状态
-        if !customCoverVersion.isEmpty, customCoverImage() == nil {
+        if !customCoverVersion.isEmpty, customCoverImage() == nil, customCoverThumb == nil {
             customCoverVersion = ""
             UserDefaults(suiteName: "group.com.az.cmusic.player")?.removeObject(forKey: "customCoverVersion")
         }
@@ -1260,34 +1265,66 @@ final class BackgroundTaskBox: @unchecked Sendable {
     // 自定义照片封面（蓝色卡/灵动岛）：居中裁方图压 600px 存 App Group，
     // 版本号一起更新并立即同步 Live Activity；系统卡仍用歌曲封面
     func customCoverImage() -> UIImage? {
-        guard !customCoverVersion.isEmpty,
-              let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") else { return nil }
-        return UIImage(contentsOfFile: dir.appendingPathComponent("custom-cover.jpg").path)
+        if !customCoverVersion.isEmpty,
+           let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player"),
+           let img = UIImage(contentsOfFile: dir.appendingPathComponent("custom-cover.jpg").path) {
+            return img
+        }
+        if let thumb = customCoverThumb { return UIImage(data: thumb) }
+        return nil
     }
-    func setCustomCoverImage(data: Data) -> Bool {
-        guard let image = UIImage(data: data),
-              let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") else { return false }
+    // 返回 nil=成功，否则是给用户看的失败原因。解码走 ImageIO 缩略图
+    // （HEIC/方向/大图都稳），App Group 写不了也不算失败：小图内嵌兜底
+    func setCustomCoverImage(data: Data) -> String? {
+        guard !data.isEmpty else { return "照片数据为空，换一张试试" }
+        let image: UIImage?
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: 1200] as CFDictionary) {
+            image = UIImage(cgImage: cg)
+        } else {
+            image = UIImage(data: data)
+        }
+        guard let image = image, image.size.width > 0, image.size.height > 0 else {
+            return "这张照片解码失败（格式不支持），换一张 JPG/PNG/HEIC 试试"
+        }
         let side = 600.0
         let square = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
             let fill = max(side / image.size.width, side / image.size.height)
             let w = image.size.width * fill, h = image.size.height * fill
             image.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
         }
-        guard let jpeg = square.jpegData(compressionQuality: 0.85) else { return false }
-        do {
-            try jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)
-        } catch { return false }
+        guard let jpeg = square.jpegData(compressionQuality: 0.85) else {
+            return "照片转码失败，换一张试试"
+        }
+        if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
+            _ = try? jpeg.write(to: dir.appendingPathComponent("custom-cover.jpg"), options: .atomic)) != nil
+        }
+        customCoverThumb = Player.makeThumb(square)
+        UserDefaults.standard.set(customCoverThumb, forKey: "customCoverThumb")
         customCoverVersion = UUID().uuidString
-        UserDefaults(suiteName: "group.com.az.cmusic.player")?.set(customCoverVersion, forKey: "customCoverVersion")
+        UserDefaults.standard.set(customCoverVersion, forKey: "customCoverVersion")
+        if let shared = UserDefaults(suiteName: "group.com.az.cmusic.player") {
+            shared.set(customCoverVersion, forKey: "customCoverVersion")
+            shared.synchronize()
+        }
         syncLiveActivity()
-        return true
+        return nil
     }
     func clearCustomCover() {
         if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.az.cmusic.player") {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("custom-cover.jpg"))
         }
+        customCoverThumb = nil
+        UserDefaults.standard.removeObject(forKey: "customCoverThumb")
+        UserDefaults.standard.removeObject(forKey: "customCoverVersion")
         customCoverVersion = ""
-        UserDefaults(suiteName: "group.com.az.cmusic.player")?.removeObject(forKey: "customCoverVersion")
+        if let shared = UserDefaults(suiteName: "group.com.az.cmusic.player") {
+            shared.removeObject(forKey: "customCoverVersion")
+            shared.synchronize()
+        }
         syncLiveActivity()
     }
     var lyricAdvanceIsPerSong: Bool {
@@ -3290,7 +3327,7 @@ final class BackgroundTaskBox: @unchecked Sendable {
         let rawLyric = lyricOverride ?? currentLyric
         lastSentLyric = rawLyric
         let lyric = floatingLyrics ? rawLyric : ""
-        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: coverThumb, coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion)
+        let state = CMusicActivityAttributes.ContentState(title: cur.title, artist: cur.artist, album: cur.album, colors: coverColors.isEmpty ? cur.colors : coverColors, playing: playing, progress: liveProgress, endDate: end, lyric: lyric, coverData: customCoverVersion.isEmpty ? coverThumb : (customCoverThumb ?? coverThumb), coverId: coverFileId == cur.id ? cur.id : "", customCoverId: customCoverVersion)
         scheduleLyricSync(after: scheduleAfter)
         // 只领养本进程的活动：启动时上一进程的残留正在结束，不许领养；
         // 多余的活动（残留/重复请求）全部结束，只留一个
@@ -7039,12 +7076,22 @@ struct SettingsView: View {
                 guard let item = item else { return }
                 Task {
                     coverBusy = true; defer { coverBusy = false; coverPhotoItem = nil }
-                    if let data = try? await item.loadTransferable(type: Data.self),
-                       p.setCustomCoverImage(data: data) {
-                        Haptics.tap()
-                        coverMsg = "已设为蓝色卡封面"
+                    coverMsg = "读取照片中…"
+                    var data = try? await item.loadTransferable(type: Data.self)
+                    if data == nil || data?.isEmpty == true {
+                        // Data 直读失败（iCloud 原图/HEIC 等）走相册资产再读一次
+                        data = await Self.loadPhotoAssetData(item)
+                    }
+                    guard let data = data, !data.isEmpty else {
+                        coverMsg = "照片读取失败：原图可能在 iCloud 未下载，先在相册打开这张图等它下载完再选"
+                        return
+                    }
+                    if let err = p.setCustomCoverImage(data: data) {
+                        coverMsg = err
                     } else {
-                        coverMsg = "照片读取失败，换一张试试"
+                        Haptics.tap()
+                        coverPreview = p.customCoverImage()
+                        coverMsg = "已设为蓝色卡封面，锁屏/灵动岛立即显示"
                     }
                 }
             }
@@ -7080,6 +7127,25 @@ struct SettingsView: View {
                 }
             }
             .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
+        }
+    }
+    static func loadPhotoAssetData(_ item: PhotosPickerItem) async -> Data? {
+        guard let id = item.itemIdentifier else { return nil }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+        return await withCheckedContinuation { cont in
+            let opts = PHImageRequestOptions()
+            opts.isNetworkAccessAllowed = true
+            opts.deliveryMode = .highQualityFormat
+            opts.isSynchronous = false
+            var resumed = false
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: opts) { data, _, _, info in
+                if resumed { return }
+                if (info?[PHImageResultIsDegradedKey] as? Bool) == true { return }
+                resumed = true
+                cont.resume(returning: data)
+            }
         }
     }
     // 音源延迟检测：下载+加载脚本，有当前歌曲时再真解析一次 128k，
