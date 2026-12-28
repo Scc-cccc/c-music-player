@@ -4262,11 +4262,29 @@ struct PickedMovie: Transferable {
 }
 
 // 所有弹窗/sheet 统一的右上角向下收起按钮：点按 dismiss，不用下滑关闭。
-// 挂在每个 .sheet 的出口内容上，sheet 内推入的子页（歌单详情、歌手曲目）
-// 也一直可见，点按收起整个 sheet。位置在导航栏+大标题下方、右上角：
-// 原来 top 50 正压在工具行上，和「我的歌单」刷新（及待放排序/清空）
-// 重叠；下移到 112 错开整行，各页右上角按钮都不遮挡。
+// 改走系统工具栏（topBarTrailing）：系统自动与刷新/排序/清空等工具按钮
+// 并排错开，不再用固定偏移 overlay——偏移 50 压工具行、112 压首行
+// （设置「音源」箭头），各页标题高度不同，没有一个偏移能全对。
 struct SheetDismissChevron: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.tap()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .accessibilityLabel("收起")
+            }
+        }
+    }
+}
+
+// 无导航栏的页（账号页）用 overlay 版：贴右上角，标题居中不重叠。
+struct SheetDismissOverlay: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     func body(content: Content) -> some View {
         content.overlay(alignment: .topTrailing) {
@@ -4285,7 +4303,7 @@ struct SheetDismissChevron: ViewModifier {
             }
             .buttonStyle(MomentsPressStyle(scale: 0.88))
             .accessibilityLabel("收起")
-            .padding(.top, 112)
+            .padding(.top, 16)
             .padding(.trailing, 16)
         }
     }
@@ -4293,6 +4311,7 @@ struct SheetDismissChevron: ViewModifier {
 
 extension View {
     func sheetDismissChevron() -> some View { modifier(SheetDismissChevron()) }
+    func sheetDismissOverlay() -> some View { modifier(SheetDismissOverlay()) }
 }
 
 enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,favorites
@@ -4441,7 +4460,7 @@ struct ContentView: View {
         .sheet(item:$sheet){ s in
             Group {
                 switch s{
-                case .account: AccountView()
+                case .account: AccountView().sheetDismissOverlay()
                 case .search: SearchView(p:p)
                 case .library: LibraryView(p:p,sheet:$sheet)
                 case .settings: SettingsView(p:p)
@@ -4449,7 +4468,7 @@ struct ContentView: View {
                 case .playlists: PlaylistsView(p:p)
                 case .favorites: FavoritesView(p:p)
                 }
-            }.sheetDismissChevron()
+            }
         }
     }
     func fmt(_ t:Double)->String{ String(format:"%d:%02d",Int(t)/60,Int(t)%60) }
@@ -5544,12 +5563,12 @@ struct LibraryView: View {
                         } }.padding() }
                 } else if tab==1{
                     List(Array(Set(p.queue.map(\.artist))),id:\.self){ a in
-                        NavigationLink(a){ List(p.queue.filter{$0.artist==a}){ s in SongRow(song:s,p:p){ p.playSong(s) } } }
+                        NavigationLink(a){ List(p.queue.filter{$0.artist==a}){ s in SongRow(song:s,p:p){ p.playSong(s) } }.sheetDismissChevron() }
                     }
                 } else {
                     List(p.queue){ s in SongRow(song:s,p:p){ p.playSong(s) } }
                 }
-            }.navigationTitle("曲库")
+            }.navigationTitle("曲库").sheetDismissChevron()
             .overlay{ if p.queue.isEmpty{ Text("还没有歌曲，去「我的歌单」或搜索添加").foregroundStyle(.secondary).padding() } }
         }
     }
@@ -5567,7 +5586,7 @@ struct QueueView: View {
                         if i==p.index{ Text("正在播放").font(.caption).foregroundStyle(.green) }
                         else if i==p.index+1{ Text("下一首").font(.caption).foregroundStyle(.secondary) } }
                 }.onDelete{ p.queue.remove(atOffsets:$0) }
-            }.navigationTitle("待放歌单")
+            }.navigationTitle("待放歌单").sheetDismissChevron()
             .toolbar{
                 ToolbarItem(placement: .topBarTrailing) {
                     SongSortMenu(modeRaw: $sortModeRaw, ascending: $sortAscending) { mode, asc in
@@ -5597,7 +5616,7 @@ struct FavoritesView: View {
         NavigationStack{
             List(p.favSongs){ s in
                 SongRow(song:s,p:p){ p.playSong(s, all: p.favSongs, playlistName: "我的收藏") }
-            }.navigationTitle("我的收藏")
+            }.navigationTitle("我的收藏").sheetDismissChevron()
             .overlay{ if p.favorites.isEmpty{ Text("还没有收藏，点爱心收藏歌曲").foregroundStyle(.secondary) } }
         }
     }
@@ -6331,7 +6350,7 @@ struct AccountView: View {
         }
         .onDisappear { qr.stop() }
         .onChange(of: qr.done) { _, d in if d { refresh += 1 } }
-        .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf).sheetDismissChevron() }
+        .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf) }
     }
     func isLoggedIn(_ pf: Platform) -> Bool { UserDefaults.standard.bool(forKey: "login_\(pf.name)") }
     func logout(_ pf: Platform) {
@@ -6491,7 +6510,7 @@ struct SearchView: View {
                         }.padding()
                     }
                 }
-            }.navigationTitle("搜索")
+            }.navigationTitle("搜索").sheetDismissChevron()
             .searchable(text:$q,prompt:"搜歌曲")
             .onSubmit(of:.search){ Task{ await search() } }
             .onChange(of:q){ _,v in if v.isEmpty{ searched = false; results = []; msg = "" } }
@@ -6576,7 +6595,7 @@ struct SourceEditView: View {
                         dismiss()
                     }
                 }
-            }.navigationTitle("修改音源")
+            }.navigationTitle("修改音源").sheetDismissChevron()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
             .onAppear {
                 let parts = entry.split(separator: "|").map(String.init)
@@ -6936,7 +6955,7 @@ struct SettingsView: View {
                     HStack{ Text("开发者"); Spacer(); Text("Scc-ccc").foregroundStyle(.secondary) }
                     HStack{ Text("版本"); Spacer(); Text(appVersion).foregroundStyle(.secondary) }
                 }
-            }.navigationTitle("设置")
+            }.navigationTitle("设置").sheetDismissChevron()
             .onAppear{ cache.refreshStats() }
             .task(id: p.bgFileName) {
                 if p.bgMode == "image", let url = p.bgURL {
@@ -6976,7 +6995,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry).sheetDismissChevron() }
+            .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
         }
     }
     // 音源延迟检测：下载+加载脚本，有当前歌曲时再真解析一次 128k，
@@ -8026,7 +8045,7 @@ CoverImage(img: pl.cover, colors: PlatformAPI.colors(pl.platform), size: 48)
                         }
                     }
                 }
-            }.navigationTitle("我的歌单")
+            }.navigationTitle("我的歌单").sheetDismissChevron()
             .toolbar {
                 Button { Haptics.tap(); Task { await load() } } label: {
                     HStack(spacing: 5) {
@@ -8070,7 +8089,7 @@ struct PlaylistDetailView: View {
             ForEach(displayTracks) { s in
                 SongRow(song: s, p: p) { p.playSong(s, all: displayTracks, playlist: playlist) }
             }
-        }.navigationTitle(playlist.name)
+        }.navigationTitle(playlist.name).sheetDismissChevron()
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 SongSortMenu(modeRaw: $sortModeRaw, ascending: $sortAscending)
