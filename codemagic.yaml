@@ -6,6 +6,9 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Restore icon
+        script: |
+          base64 -D -i icon.b64 -o CMusicApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
       - name: Build unsigned
         script: |
           set -e

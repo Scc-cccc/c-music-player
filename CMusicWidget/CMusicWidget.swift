@@ -37,7 +37,7 @@ struct CoverView: View {
 struct StateIcon: View {
     var playing: Bool
     var body: some View {
-        Image(systemName: playing ? "waveform" : "pause.fill")
+        Image(systemName: playing ? "pause.fill" : "play.fill")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(.white)
             .contentTransition(.symbolEffect(.replace))
@@ -174,7 +174,7 @@ struct CMusicLiveActivity: Widget {
                 }
             } minimal: {
                 if true {
-                    Image(systemName: context.state.playing ? "music.note" : "pause.fill")
+                    Image(systemName: context.state.playing ? "pause.fill" : "play.fill")
                         .foregroundStyle(widgetHex(context.state.colors.first ?? "7C3AED"))
                 }
             }

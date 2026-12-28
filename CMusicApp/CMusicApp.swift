@@ -8,6 +8,7 @@ import CryptoKit
 import CoreImage.CIFilterBuiltins
 import WidgetKit
 import MediaToolbox
+import MediaPlayer
 import PhotosUI
 import UniformTypeIdentifiers
 
@@ -820,6 +821,26 @@ struct CalibSegMeasure {
     var bestIndex: Int
 }
 
+// 后台任务保活盒：begin 同步拿到 id，end 幂等，过期回调自结束。
+// 后台切歌解析/锁屏远程命令都靠它撑到真出声，否则当前歌一停、
+// 没有音频在播，系统立刻挂起进程，解析 Task 被冻住要等回前台。
+final class BackgroundTaskBox: @unchecked Sendable {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+    private let lock = NSLock()
+    init(name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+    }
+    func end() {
+        lock.lock()
+        let cur = id
+        id = .invalid
+        lock.unlock()
+        if cur != .invalid { UIApplication.shared.endBackgroundTask(cur) }
+    }
+}
+
 @MainActor final class Player: ObservableObject {
     static let shared = Player()
     @Published var queue: [Song] = []
@@ -1002,6 +1023,15 @@ struct CalibSegMeasure {
     // 灵动岛心跳：播放中每 30 秒同步一次刷新 staleDate（15 分钟）
     private var lastActivityHeartbeatAt = Date.distantPast
     private var rateObs: NSKeyValueObservation?
+    private var endObs: NSObjectProtocol?
+    private var lastEndedItem: ObjectIdentifier?
+    private var preloadTask: Task<Void, Never>?
+    private var preloadingSongId = ""
+    // 预选的下一首（随机模式提前抽定，预解析和真正切歌用同一首；
+    // 不提前抽定就没法预解析，后台播完才现抽现解析必然卡/冻）。
+    // 存下标+歌曲 id 双校验：待放被删歌/清空/重排后对不上就作废重抽
+    private var plannedNextIndex: Int? = nil
+    private var plannedNextSongId = ""
     private var statusObs: NSKeyValueObservation?
     private var itemObs: NSKeyValueObservation?
     private var wasPlayingBeforeInterruption = false
@@ -1025,6 +1055,8 @@ struct CalibSegMeasure {
     private var currentPlaylistInfo: PlaylistInfo?
     private var currentPlaylistName = ""
     private var pendingActivityState: (state: CMusicActivityAttributes.ContentState, stale: Date)?
+    private var lastSentPlaying: Bool? = nil
+    private var playingConfirmTask: Task<Void, Never>? = nil
     private var activityUpdateTask: Task<Void, Never>?
     init() {
         // 随机与循环互斥：旧版本存下的双开状态启动时清掉（保留随机）
@@ -1044,6 +1076,9 @@ struct CalibSegMeasure {
             lyricCalibTried = [:]
         }
         registerAudioObservers()
+        // 远程命令启动就注册：只在 start() 里注册的话，暂停后进程被
+        // 系统回收/重启时锁屏磁贴点了没人接（Now Playing 还挂着）
+        setupRemoteCommands()
         // 上一进程被杀（划掉后台）时灵动岛活动不会自己结束，staleDate
         // 之前是 nil，残留能挂几个小时。新进程启动时还没选歌，系统里
         // 已有的活动必然是上一进程的残留，全部结束；桌面歌词快照一并清。
@@ -1790,7 +1825,7 @@ struct CalibSegMeasure {
         }
         finishFade()
         av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel()
-        syncLiveActivity()
+        syncLiveActivity(); updateNowPlaying()
     }
     // 当前是不是在恢复被占用/打断的那首：是的话失败也不许自动跳下一首，
     // 停在当前歌让用户再点播放重试（自动跳歌只用于正常播放解析失败）
@@ -1803,6 +1838,7 @@ struct CalibSegMeasure {
         guard queue.count > 1, autoSkipCount < min(5, queue.count - 1) else { return false }
         autoSkipCount += 1
         msg = "这首播不了，自动下一首…"
+        clearPlannedNext()
         index = (index + 1) % queue.count
         playing = true
         restart()
@@ -1832,12 +1868,141 @@ struct CalibSegMeasure {
                 }
             }
         }
+        // 后台/锁屏自动下一首：不能只靠 0.05 秒 Timer（后台被系统挂起，
+        // 播完没人切歌）。播完通知在后台音频模式下照样送达，在这里兜底切歌；
+        // 前台 Timer 提前 crossfade 切走后旧 item 不再是 currentItem，不会重复切
+        if let item = player.currentItem {
+            if let old = endObs { NotificationCenter.default.removeObserver(old) }
+            endObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleTrackEnded(item) }
+            }
+        }
         rateObs = player.observe(\.rate, options: [.new]) { [weak self] pl, _ in
             Task { @MainActor in self?.checkPlayerStopped(pl) }
         }
         statusObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
             Task { @MainActor in self?.checkPlayerStopped(pl) }
         }
+    }
+    private func handleTrackEnded(_ item: AVPlayerItem) {
+        guard playing, av?.currentItem === item else { return }
+        let oid = ObjectIdentifier(item)
+        guard lastEndedItem != oid else { return }
+        lastEndedItem = oid
+        autoNext()
+    }
+    private func clearPlannedNext() {
+        plannedNextIndex = nil
+        plannedNextSongId = ""
+    }
+    // 下一首是哪首：单曲循环没有下一首；随机模式提前抽定并记住
+    // （预解析的就是切歌时真播的那首）；顺序/列表循环按下标推。
+    // 计划失效（待放删歌/清空/重排、计划正好是当前歌）就作废重抽
+    private func plannedNextIndexValue() -> Int? {
+        guard queue.count > 1, repeatMode != 1 else { return nil }
+        if shuffle {
+            if let pi = plannedNextIndex, queue.indices.contains(pi),
+               pi != index, queue[pi].id == plannedNextSongId {
+                return pi
+            }
+            var i = index
+            while i == index { i = Int.random(in: 0..<queue.count) }
+            plannedNextIndex = i
+            plannedNextSongId = queue[i].id
+            return i
+        }
+        let ni = index + 1 < queue.count ? index + 1 : (repeatMode == 2 ? 0 : -1)
+        return (ni >= 0 && ni != index) ? ni : nil
+    }
+    // 预解析下一首链接（顺序/列表循环/随机都预解析）：后台播完切歌时
+    // 直接 start，不用现解析。解析全程挂后台任务：当前歌播完/被暂停的
+    // 瞬间没有音频保活，没挂任务解析会被系统挂起冻住、等回前台才继续
+    private func preloadNext() {
+        guard let ni = plannedNextIndexValue() else { return }
+        let nxt = queue[ni]
+        guard (nxt.url ?? "").isEmpty, SongCache.shared.localURL(for: nxt, quality: quality) == nil else { return }
+        guard preloadingSongId != nxt.id else { return }
+        preloadingSongId = nxt.id
+        preloadTask?.cancel()
+        let targetId = nxt.id
+        let bg = BackgroundTaskBox(name: "cmusic-preload-next")
+        preloadTask = Task {
+            defer { bg.end() }
+            if let r = try? await SourceEngine.shared.resolve(song: nxt, sources: sources, quality: quality),
+               let i = queue.firstIndex(where: { $0.id == targetId }) {
+                queue[i].url = r.url
+            }
+            if preloadingSongId == targetId { preloadingSongId = "" }
+        }
+    }
+    // 锁屏/控制中心 Now Playing + 远程控制：后台切歌后系统界面跟上，
+    // 也让系统认这是正在播放的音频 App（后台不被挂起的前提之一）
+    private func updateNowPlaying() {
+        guard let cur = song else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
+            return
+        }
+        // playbackState 和 rate 一起给：只给 rate 时系统磁贴的播放/暂停
+        // 状态判定不稳，暂停后磁贴还显示在播、点播放被当成暂停处理
+        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: cur.title,
+            MPMediaItemPropertyArtist: cur.artist,
+            MPMediaItemPropertyAlbumTitle: cur.album,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: playhead,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+        ]
+        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let img = coverThumb, let ui = UIImage(data: img) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: ui.size) { _ in ui }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+    private var remoteCommandsSet = false
+    // 远程命令 handler 是同步返回的：必须在返回前同步 beginBackgroundTask
+    // 并等真出声再 end。旧写法起个 Task 就 return .success，暂停状态下
+    // 没有音频保活，系统随即挂起进程，Task/解析被冻住——锁屏暂停后点
+    // 播放不继续、切歌要解锁进 App 才动，就是这么来的
+    private func remoteTarget(_ action: @escaping @MainActor (Player) async -> Void)
+        -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        { [weak self] _ in
+            guard let self = self else { return .commandFailed }
+            let bg = BackgroundTaskBox(name: "cmusic-remote-command")
+            Task { @MainActor in
+                await action(self)
+                bg.end()
+            }
+            return .success
+        }
+    }
+    private func setupRemoteCommands() {
+        guard !remoteCommandsSet else { return }
+        remoteCommandsSet = true
+        let c = MPRemoteCommandCenter.shared()
+        // play 是显式「播放」不是切换：旧写法接 toggleAndWait，playing
+        // 标记与真实 rate 对不上时点播放反而暂停。toggle 单独接
+        // togglePlayPauseCommand（耳机/锁屏磁贴的切换走这条，之前没注册）
+        c.playCommand.isEnabled = true
+        c.playCommand.addTarget(handler: remoteTarget { await $0.resumeAndWait() })
+        c.pauseCommand.isEnabled = true
+        c.pauseCommand.addTarget(handler: remoteTarget { $0.pause() })
+        c.togglePlayPauseCommand.isEnabled = true
+        c.togglePlayPauseCommand.addTarget(handler: remoteTarget { await $0.toggleAndWait() })
+        c.nextTrackCommand.isEnabled = true
+        c.nextTrackCommand.addTarget(handler: remoteTarget { await $0.skipNextAndWait() })
+        c.previousTrackCommand.isEnabled = true
+        c.previousTrackCommand.addTarget(handler: remoteTarget { await $0.skipPrevAndWait() })
+        // 没实现的命令明确禁用，不让系统磁贴显示点了没反应的控件
+        c.seekForwardCommand.isEnabled = false
+        c.seekBackwardCommand.isEnabled = false
+        c.skipForwardCommand.isEnabled = false
+        c.skipBackwardCommand.isEnabled = false
+        c.changePlaybackPositionCommand.isEnabled = false
+        c.ratingCommand.isEnabled = false
+        c.likeCommand.isEnabled = false
+        c.dislikeCommand.isEnabled = false
+        c.bookmarkCommand.isEnabled = false
     }
     // rate 变 0 且状态 paused（不是缓冲 waiting、不是播完、不是刚按下播放）= 被系统/其他软件停了。
     // 灵动岛切歌后新歌还在解析/缓冲、没真正出过声时 rate 也是 0，那不是被占用，
@@ -2034,6 +2199,24 @@ struct CalibSegMeasure {
     }
     // 灵动岛点播放/暂停：真正在播/缓冲才暂停；被打断停住（playing 标记还留着
     // 但 rate 已是 0）或已暂停时，强制激活会话恢复当前歌继续播，不被占用拦
+    // 锁屏/控制中心显式点「播放」：只恢复、绝不暂停。已出声就什么都
+    // 不做；缓冲/解析中就等它出声；暂停/被打断停住就强制恢复当前歌
+    // 同位置继续（已加载播放器还在时 start 同链接直接 av.play）
+    func resumeAndWait() async {
+        if playing, (av?.rate ?? 0) > 0 { return }
+        if playing, av?.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            await waitPlaybackStart(force: true)
+            return
+        }
+        if playing, av == nil, interruptedSongId.isEmpty {
+            // 正在解析新歌：等它出声，别重复触发解析；等完还没出声且
+            // playing 已被解析失败清掉，就落到下面强制恢复再试一次
+            await waitPlaybackStart(force: true)
+            if (av?.rate ?? 0) > 0 || playing { return }
+        }
+        forceResumeCurrent()
+        await waitPlaybackStart(force: true)
+    }
     func toggleAndWait() async {
         let buffering = av?.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if playing, (av?.rate ?? 0) > 0 || buffering {
@@ -2041,15 +2224,19 @@ struct CalibSegMeasure {
             return
         }
         if playing, av == nil, interruptedSongId.isEmpty {
-            // 正在解析新歌：等它出声，别重复触发解析
+            // 正在解析新歌：等它出声，别重复触发解析；解析死了
+            // （playing 被清）就强制恢复当前歌，不许点了没反应
             await waitPlaybackStart(force: true)
-            return
+            if (av?.rate ?? 0) > 0 || playing { return }
         }
         forceResumeCurrent()
         await waitPlaybackStart(force: true)
     }
-    // 强制激活音频会话：先正常激活，失败就停用再激活，把音频抢回来；
-    // 实在激活不了也不拦播放，后面照样 av.play() 执行
+    // 强制激活音频会话：设类别后直接激活，失败重设类别再激活一次；
+    // 实在激活不了也不拦播放，后面照样 av.play() 执行。
+    // 不许先 setActive(false) 再激活：锁屏后台下停用会丢掉 Now Playing
+    // 身份和后台起播资格，再激活经常直接失败，暂停后点播放就不继续。
+    // .playback 独占类别 setActive(true) 本身就会打断其他应用，不用先停
     private func activateSessionForced() {
         let session = AVAudioSession.sharedInstance()
         let opts: AVAudioSession.CategoryOptions = mixWithOthers ? [.mixWithOthers] : []
@@ -2057,7 +2244,6 @@ struct CalibSegMeasure {
         do {
             try session.setActive(true)
         } catch {
-            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             try? session.setCategory(.playback, mode: .default, options: opts)
             try? session.setActive(true)
         }
@@ -2094,7 +2280,7 @@ struct CalibSegMeasure {
     }
     func playAt(_ i: Int) {
         guard queue.indices.contains(i) else { return }
-        autoSkipCount = 0; interruptedSongId = ""
+        autoSkipCount = 0; interruptedSongId = ""; clearPlannedNext()
         index = i; playing = true; restart()
     }
     // 播放器真实时间（progress 是 0.1 秒定时器刷的，拿它算歌词会慢一拍）
@@ -2121,7 +2307,7 @@ struct CalibSegMeasure {
     }
     func playSong(_ s: Song, all: [Song]? = nil, playlist: PlaylistInfo? = nil, playlistName: String? = nil) {
         launchRandomAvailable = false
-        autoSkipCount = 0; interruptedSongId = ""
+        autoSkipCount = 0; interruptedSongId = ""; clearPlannedNext()
         if let all = all, !all.isEmpty {
             let base = Date().timeIntervalSince1970
             queue = all.enumerated().map { i, t -> Song in
@@ -2246,14 +2432,20 @@ struct CalibSegMeasure {
             start(url: u)
             SongCache.shared.cache(song: cur, from: u, quality: quality)
         } else {
-            playing = true; msg = "音源解析中…"; syncLiveActivity()
+            playing = true; msg = "音源解析中…"; syncLiveActivity(); updateNowPlaying()
             let targetId = cur.id
+            // 后台切歌解析必须挂后台任务：上一首已停、没有音频保活，
+            // 不挂的话解析 Task 被系统挂起冻住，回前台才继续播
+            let bg = BackgroundTaskBox(name: "cmusic-resolve-current")
             Task {
+                defer { bg.end() }
                 do {
                     let r = try await SourceEngine.shared.resolve(song: cur, sources: sources, quality: self.quality)
                     guard self.song?.id == targetId else { return }
                     let u = r.url
-                    self.queue[self.index].url = u
+                    if let i = self.queue.firstIndex(where: { $0.id == targetId }) {
+                        self.queue[i].url = u
+                    }
                     SongCache.shared.cache(song: cur, from: u, quality: r.quality)
                     self.msg = ""
                     if self.playing { self.start(url: u) } else { self.syncLiveActivity() }
@@ -2301,6 +2493,7 @@ struct CalibSegMeasure {
         }
         lastPlayAt = Date(); msg = ""
         av?.play(); playing = true; startTimer(); syncLiveActivity()
+        setupRemoteCommands(); updateNowPlaying(); preloadNext()
         // 新歌出声的同时旧歌淡出（没有淡出层时 finishFade 只恢复音量）
         if outgoing != nil { beginCrossfade() } else { av?.volume = 1 }
     }
@@ -2310,7 +2503,7 @@ struct CalibSegMeasure {
         forcePlayUntil = Date.distantPast; forceNextPlay = false
         wasPlayingBeforeInterruption = false
         finishFade()
-        av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity()
+        av?.pause(); playing = false; timer?.invalidate(); lyricTask?.cancel(); syncLiveActivity(); updateNowPlaying()
     }
     // 定时关闭：设置里选时长后调用；到点先 3 秒淡出再暂停，音量恢复，
     // 下次点播放正常出声。改选/关闭会取消上一轮计时
@@ -2569,11 +2762,15 @@ struct CalibSegMeasure {
         repeatMode = (repeatMode + 1) % 3
         if repeatMode != 0 { shuffle = false }
         saveMode()
+        // 模式变了下一首就变了：作废旧计划，按新模式立刻预解析，
+        // 不等当前歌播完在后台现解析
+        clearPlannedNext(); preloadNext()
     }
     func toggleShuffle() {
         shuffle.toggle()
         if shuffle { repeatMode = 0 }
         saveMode()
+        clearPlannedNext(); preloadNext()
     }
     // 待放歌单一个图标按钮：循环 <-> 随机 点一下切换（顺序态先进入列表循环），与播放页同一组状态
     func toggleQueueMode() {
@@ -2585,6 +2782,7 @@ struct CalibSegMeasure {
             shuffle = true; repeatMode = 0
         }
         saveMode()
+        clearPlannedNext(); preloadNext()
     }
     // 待放排序更换：按保存的选择重排待放（播放顺序跟着变），当前歌不丢、不断播
     func sortQueue(mode: SongSortMode, ascending: Bool) {
@@ -2612,6 +2810,7 @@ struct CalibSegMeasure {
         }
         queue = sorted.map { $0.element }
         index = sorted.firstIndex(where: { $0.offset == curOffset }) ?? 0
+        clearPlannedNext(); preloadNext()
     }
     private func applySavedQueueSort() {
         let mode = SongSortMode(rawValue: UserDefaults.standard.string(forKey: "queueSortMode") ?? "") ?? .original
@@ -2622,12 +2821,13 @@ struct CalibSegMeasure {
     func next() {
         guard !queue.isEmpty else { return }
         if shuffle, queue.count > 1 {
-            var i = index
-            while i == index { i = Int.random(in: 0..<queue.count) }
-            index = i
+            // 用预选并预解析好的那首，不再现抽（现抽的没预解析，
+            // 后台切过去还要现解析）；没计划时 plannedNextIndexValue 现抽
+            index = plannedNextIndexValue() ?? index
         } else {
             index = (index + 1) % queue.count
         }
+        clearPlannedNext()
         restart()
     }
     func autoNext() {
@@ -2635,20 +2835,24 @@ struct CalibSegMeasure {
         if repeatMode == 1 { restart(); return }
         if shuffle { next(); return }
         if index >= queue.count - 1 {
-            if repeatMode == 2 { index = 0; restart() }
+            if repeatMode == 2 { clearPlannedNext(); index = 0; restart() }
             else { pause(); progress = 0; syncLiveActivity() }
         } else {
-            index += 1; restart()
+            clearPlannedNext(); index += 1; restart()
         }
     }
-    func prev() { guard !queue.isEmpty else { return }; index = (index - 1 + queue.count) % queue.count; restart() }
-    func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; index = i; restart() }
+    func prev() { guard !queue.isEmpty else { return }; clearPlannedNext(); index = (index - 1 + queue.count) % queue.count; restart() }
+    func jump(_ i: Int) { guard queue.indices.contains(i) else { return }; interruptedSongId = ""; clearPlannedNext(); index = i; restart() }
     private func restart() {
         progress = 0; clock.seconds = 0; seekGeneration += 1; seekWaitGeneration += 1; loadedURL = ""; loadedSongId = ""; pendingSeek = nil; seekInFlight = false; playerDidPlay = false; seekCorrectionSongId = ""; calibSeekContaminatedSongId = ""
         handoffForCrossfade()
         recordRecentSong()
         refreshCoverColors(); refreshLyrics()
         if playing { play() } else { syncLiveActivity() }
+        // 切完立刻预选+预解析再下一首（暂停状态切歌也预解析，
+        // 锁屏点下一首/播放时链接已在手）；Now Playing 同步新歌，
+        // 解析期间锁屏磁贴不还挂着上一首
+        updateNowPlaying(); preloadNext()
     }
     private func startTimer() {
         timer?.invalidate()
@@ -2915,6 +3119,20 @@ struct CalibSegMeasure {
         // 切歌/暂停/歌词变化都同步走到这里立即推送；更新串行合并，
         // 只发最新状态，旧状态不许后到覆盖新歌（那是灵动岛延迟/串歌的来源之一）
         pendingActivityState = (state: state, stale: stale)
+        // 播放/暂停切换不能被逐句歌词更新挤掉：状态变了就 0.8 秒后补发
+        // 一次确认（仍是同一状态才发），防系统限流/合并时岛上图标不切换
+        if lastSentPlaying != playing {
+            lastSentPlaying = playing
+            playingConfirmTask?.cancel()
+            let confirmPlaying = playing
+            let confirmSongId = cur.id
+            playingConfirmTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled, let self = self,
+                      self.playing == confirmPlaying, self.song?.id == confirmSongId else { return }
+                self.syncLiveActivity()
+            }
+        }
         guard activityUpdateTask == nil else { return }
         activityUpdateTask = Task { [weak self] in
             while let self = self, let latest = self.pendingActivityState {
@@ -3498,96 +3716,42 @@ struct MeshBG: View {
     }
 }
 
-struct Vinyl: View {
+// 播放页专辑封面大图：圆角方形展示封面本身（不再是黑胶唱片，不旋转）；
+// 无封面/加载中/加载失败用歌曲色渐变 + 音符占位；播放时放大、暂停时略缩小
+struct AlbumCoverView: View {
     var song: Song; var playing: Bool; var colors: [String] = []
-    var labelColors: [String] { colors.isEmpty ? song.colors : colors }
-    @State private var angle: Double = 0
+    var coverColors: [String] { colors.isEmpty ? song.colors : colors }
     var d: CGFloat { min(UIScreen.main.bounds.width * 0.68, 272) }
+    var radius: CGFloat { d * 0.09 }
     var body: some View {
         ZStack {
-            disc
-                .rotationEffect(.degrees(angle))
-                .scaleEffect(playing ? 1 : 0.85)
-                .animation(.spring(response: 0.55, dampingFraction: 0.55), value: playing)
-                .onChange(of: playing) { _, p in
-                    if p { withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) { angle += 360 } }
-                }
-            tonearm
-        }
-        .frame(width: d, height: d)
-    }
-    var disc: some View {
-        ZStack {
-            // 盘体：深黑径向渐变，中心略亮边缘沉下去
-            Circle().fill(RadialGradient(colors: [Color(white: 0.16), Color(white: 0.05), Color.black],
-                                         center: .center, startRadius: 0, endRadius: d * 0.5))
-                .shadow(color: hex(labelColors.first ?? "7C3AED").opacity(0.55), radius: playing ? 34 : 12, y: 16)
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 6)
-            // 细密纹路
-            ForEach(0..<30, id: \.self) { i in
-                Circle().stroke(Color.white.opacity(i % 5 == 0 ? 0.10 : 0.045), lineWidth: 0.7)
-                    .frame(width: d * CGFloat(0.96 - Double(i) * 0.017), height: d * CGFloat(0.96 - Double(i) * 0.017))
-            }
-            // 曲目分隔亮带
-            ForEach([0.88, 0.74, 0.62], id: \.self) { r in
-                Circle().stroke(Color.white.opacity(0.13), lineWidth: 2.2)
-                    .frame(width: d * r, height: d * r)
-            }
-            // 光泽反射：两道对角扇形高光随盘转
-            Circle().fill(AngularGradient(colors: [.clear, .white.opacity(0.20), .clear, .clear,
-                                                   .white.opacity(0.13), .clear, .clear],
-                                          center: .center))
-                .frame(width: d, height: d)
-                .mask(Circle().frame(width: d, height: d))
-            // 边缘高光
-            Circle().stroke(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.08),
-                                                    .black.opacity(0.6), .white.opacity(0.35)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.6)
-                .frame(width: d - 1.6, height: d - 1.6)
-            // 中间封面（圆形裁切）+ 金属压环
-            ZStack {
-                Circle().fill(LinearGradient(colors: labelColors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
-                if let url = coverURL(song.img) {
-                    AsyncImage(url: url) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
+            // 占位底：歌曲色渐变 + 音符（无封面时就是最终样子）
+            RoundedRectangle(cornerRadius: radius)
+                .fill(LinearGradient(colors: coverColors.map(hex), startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: "music.note")
+                .font(.system(size: d * 0.30, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            if let url = coverURL(song.img) {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                            .transition(.opacity)
+                    } else {
+                        Color.clear
                     }
                 }
-            }.frame(width: d * 0.42, height: d * 0.42).clipShape(Circle())
-            Circle().stroke(LinearGradient(colors: [.white.opacity(0.7), .gray.opacity(0.3), .white.opacity(0.5)],
-                                           startPoint: .top, endPoint: .bottom), lineWidth: 2)
-                .frame(width: d * 0.42, height: d * 0.42)
-            // 中轴
-            Circle().fill(RadialGradient(colors: [.white, Color(white: 0.55)], center: .topLeading, startRadius: 0, endRadius: 9))
-                .frame(width: 13, height: 13)
-                .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.8))
-        }.frame(width: d, height: d)
-    }
-    var tonearm: some View {
-        ZStack(alignment: .topTrailing) {
-            // 唱臂杆（金属渐变）+ 唱头
-            VStack(spacing: 0) {
-                Capsule().fill(LinearGradient(colors: [Color(white: 0.92), Color(white: 0.45), Color(white: 0.85)],
-                                              startPoint: .leading, endPoint: .trailing))
-                    .frame(width: 5, height: d * 0.40)
-                    .shadow(color: .black.opacity(0.4), radius: 3, x: 2, y: 3)
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(LinearGradient(colors: [Color(white: 0.35), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
-                    .frame(width: 13, height: 22)
-                    .offset(x: -3, y: -2)
+                .animation(.easeInOut(duration: 0.35), value: song.img)
             }
-            .rotationEffect(.degrees(playing ? 26 : 10), anchor: .top)
-            .offset(x: -d * 0.06, y: -d * 0.10)
-            .animation(.spring(response: 0.6, dampingFraction: 0.7), value: playing)
-            // 臂座转轴
-            Circle().fill(RadialGradient(colors: [Color(white: 0.95), Color(white: 0.5), Color(white: 0.25)],
-                                         center: .topLeading, startRadius: 0, endRadius: 20))
-                .frame(width: 30, height: 30)
-                .overlay(Circle().stroke(Color.white.opacity(0.5), lineWidth: 1))
-                .shadow(color: .black.opacity(0.45), radius: 5, y: 3)
-                .offset(x: 6, y: -d * 0.13)
         }
-        .frame(width: d, height: d, alignment: .topTrailing)
-        .allowsHitTesting(false)
+        .frame(width: d, height: d)
+        .clipShape(RoundedRectangle(cornerRadius: radius))
+        .overlay(RoundedRectangle(cornerRadius: radius)
+            .stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: hex(coverColors.first ?? "7C3AED").opacity(0.55), radius: playing ? 34 : 14, y: 16)
+        .shadow(color: .black.opacity(0.45), radius: 10, y: 6)
+        .scaleEffect(playing ? 1 : 0.94)
+        .animation(.spring(response: 0.55, dampingFraction: 0.7), value: playing)
+        .accessibilityLabel(song.album.isEmpty ? "专辑封面" : "专辑封面 \(song.album)")
     }
 }
 
@@ -3835,6 +3999,39 @@ struct PickedMovie: Transferable {
     }
 }
 
+// 所有弹窗/sheet 统一的右上角向下收起按钮：点按 dismiss，不用下滑关闭。
+// 挂在每个 .sheet 的出口内容上，sheet 内推入的子页（歌单详情、歌手曲目）
+// 也一直可见，点按收起整个 sheet。位置在导航栏工具行下方、右上角，
+// 不遮挡各页已有的右上角工具按钮（待放的排序/清空、歌单的刷新等）。
+struct SheetDismissChevron: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .topTrailing) {
+            Button {
+                Haptics.tap()
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .background(.regularMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.secondary.opacity(0.25), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(MomentsPressStyle(scale: 0.88))
+            .accessibilityLabel("收起")
+            .padding(.top, 50)
+            .padding(.trailing, 16)
+        }
+    }
+}
+
+extension View {
+    func sheetDismissChevron() -> some View { modifier(SheetDismissChevron()) }
+}
+
 enum Sheet: Identifiable { case account,search,library,settings,queue,playlists,favorites
     var id:Int{hashValue} }
 
@@ -3869,7 +4066,7 @@ struct ContentView: View {
     @StateObject var p=Player.shared
     @AppStorage("currentAvatarURL") private var avatarURL = ""
     @State private var sheet:Sheet?
-    // 歌词放大模式：点歌名进入，歌词放大占主要区域、黑胶缩小上移；下滑恢复
+    // 歌词放大模式：点歌名进入，歌词放大占主要区域、封面缩小上移；下滑恢复
     @State private var lyricZoom = false
     var body: some View {
         ZStack{
@@ -3882,7 +4079,7 @@ struct ContentView: View {
             }
             VStack(spacing:10){
                 Spacer().frame(height: lyricZoom ? 2 : 26)
-                Vinyl(song:cur,playing:p.playing,colors:bgColors)
+                AlbumCoverView(song:cur,playing:p.playing,colors:bgColors)
                     .scaleEffect(lyricZoom ? 0.42 : 1)
                     .frame(height: lyricZoom ? 118 : min(UIScreen.main.bounds.width * 0.68, 272))
                 VStack(spacing:5){
@@ -3896,7 +4093,7 @@ struct ContentView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(MomentsPressStyle(scale: 0.97))
-                    .accessibilityLabel(lyricZoom ? "恢复黑胶大小" : "歌词放大")
+                    .accessibilityLabel(lyricZoom ? "恢复封面大小" : "歌词放大")
                     Text(cur.album.isEmpty ? cur.artist : "\(cur.artist) · \(cur.album)").font(.system(size:15)).foregroundStyle(.white.opacity(0.75))
                         .lineLimit(1).minimumScaleFactor(0.8).frame(height:20)
                 }
@@ -3979,15 +4176,17 @@ struct ContentView: View {
             if p.playing, p.msg.contains("占用") || p.msg.contains("打断") { p.msg = "" }
         }
         .sheet(item:$sheet){ s in
-            switch s{
-            case .account: AccountView()
-            case .search: SearchView(p:p)
-            case .library: LibraryView(p:p,sheet:$sheet)
-            case .settings: SettingsView(p:p)
-            case .queue: QueueView(p:p)
-            case .playlists: PlaylistsView(p:p)
-            case .favorites: FavoritesView(p:p)
-            }
+            Group {
+                switch s{
+                case .account: AccountView()
+                case .search: SearchView(p:p)
+                case .library: LibraryView(p:p,sheet:$sheet)
+                case .settings: SettingsView(p:p)
+                case .queue: QueueView(p:p)
+                case .playlists: PlaylistsView(p:p)
+                case .favorites: FavoritesView(p:p)
+                }
+            }.sheetDismissChevron()
         }
     }
     func fmt(_ t:Double)->String{ String(format:"%d:%02d",Int(t)/60,Int(t)%60) }
@@ -5691,7 +5890,7 @@ struct AccountView: View {
         }
         .onDisappear { qr.stop() }
         .onChange(of: qr.done) { _, d in if d { refresh += 1 } }
-        .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf) }
+        .sheet(item: $webPlatform, onDismiss: { refresh += 1 }) { pf in WebLoginView(platform: pf).sheetDismissChevron() }
     }
     func isLoggedIn(_ pf: Platform) -> Bool { UserDefaults.standard.bool(forKey: "login_\(pf.name)") }
     func logout(_ pf: Platform) {
@@ -6294,7 +6493,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry) }
+            .sheet(item:$editing){ e in SourceEditView(p:p,entry:e.entry).sheetDismissChevron() }
         }
     }
     // 音源延迟检测：下载+加载脚本，有当前歌曲时再真解析一次 128k，
@@ -7002,13 +7201,23 @@ enum PlatformAPI {
         return list.map(kgSong)
     }
 
-    // 汽水：api.qishui.com luna/pc 接口。1000006 ERR_REQUEST_FORBIDDEN 根源：
-    // aid=386088 是 PC Web 端，旧版却配 Windows 客户端参数（device_platform=windows/
-    // channel=official/LunaPC UA）且 device_id/iid/fp 拿时间戳现编、每请求都变，
-    // 端与参数对不上被风控拒。对照可用实现（music-lib soda / qishui-api）：
-    // Web 端固定 aid=386088 + device_platform=web + channel=pc_web + Chrome UA +
-    // qishui.com Referer，cookie 只需 sessionid 一系。依次试三组组合，
-    // 成功的那组记下来后续直接用，不再每请求乱试。
+    // 汽水：api.qishui.com luna/pc 接口。对照公开实现（guowenye/qishui-api、
+    // guohuiyuan/music-lib soda、sodahub-org/libresoda、MeloX QISHUI.md）：
+    // - 我的歌单（自建+我喜欢）GET /luna/pc/me/playlist?cursor=&count=50，
+    //   响应 playlists[] + has_more/next_cursor；收藏歌单在
+    //   GET /luna/pc/me/collection/mixed 的 mixed_collections[].entity.playlist。
+    //   旧版拉的是 GET /luna/pc/me/collection/playlist——那是 POST 收藏写接口
+    //   （body playlist_ids），拿它当列表拉必然失败/为空，这就是歌单拉不出来的
+    //   主因；后备的 user/playlist 是他人公开歌单口径，也不是「我的歌单」。
+    // - 参数分端：me/me/playlist/collection/mixed/user/playlist 用 PC 端参数
+    //   （精简组 aid+iid+version_code，或完整 Windows 客户端组），
+    //   device_platform=web+channel=pc_web 那组 Web 参数只适用于
+    //   playlist/detail、track_v2（music-lib 亦然）。旧版三组对所有接口乱试，
+    //   还把某接口成功的那组存下来给其他接口优先用（detail 成功存 Web 组，
+    //   下次 me/playlist 先拿 Web 组撞 1000006），且 status_code 缺席时
+    //   int(nil)=0 直接判成功，空回包也被当成功存组、真错误被吞。
+    // 现在按接口定序试组、不跨接口记组；status_code 缺席时必须带期望数据
+    // 字段才算成功；每组失败原因都带进最终报错，不吞。
     static func sodaDeviceId() -> String {
         let d = UserDefaults.standard
         if let v = d.string(forKey: "sodaDeviceId"), !v.isEmpty { return v }
@@ -7022,43 +7231,85 @@ enum PlatformAPI {
         let parts = keep.compactMap { k in jar[k].map { "\(k)=\($0)" } }
         return parts.isEmpty ? c : parts.joined(separator: "; ")
     }
-    static func sodaHTTP(_ path: String, _ extra: [(String, String)], _ c: String) async throws -> [String: Any] {
+    // 登录态判定：只有 sessionid/sessionid_ss 算汽水登录 cookie。
+    // sid_guard/ttwid 是匿名也会下发的，单独存在不算登录（旧版扫码轮询
+    // 见 sid_guard 就存「登录成功」，歌单自然拉不出来）；cookie 非空也不算。
+    static func sodaHasSession(_ c: String) -> Bool {
+        let jar = dict(c)
+        return !(jar["sessionid"] ?? "").isEmpty || !(jar["sessionid_ss"] ?? "").isEmpty
+    }
+    // expect：status_code 缺席时回包必须含其中任一数据字段才算成功
+    //（部分成功回包只有 status_info+数据、没有 status_code）。
+    static func sodaHTTP(_ path: String, _ extra: [(String, String)], _ c: String,
+                         expect: [String] = []) async throws -> [String: Any] {
         let chromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-        let webPairs: [(String, String)] = [("aid", "386088"), ("device_platform", "web"), ("channel", "pc_web")]
+        // 精简 PC 组（qishui-api mePlaylists 实测口径）：aid+iid+version_code，
+        // LunaPC UA，只带 session 系 cookie
+        let miniPairs: [(String, String)] = [("aid", "386088"), ("iid", "27960026095955"),
+                                             ("version_code", "30020100")]
+        // 完整 PC 客户端组（music-lib sodaPCAppParams 口径，字段补齐
+        // sim_region/cdid/build_mode/network_carrier/resolution/fp，
+        // 版本与 UA 对齐 3.3.0；device_id/fp 用本机持久值不每请求现编）
+        let did = sodaDeviceId()
         let pcPairs: [(String, String)] = [("aid", "386088"), ("app_name", "luna_pc"), ("region", "cn"),
-            ("geo_region", "cn"), ("os_region", "cn"), ("device_id", sodaDeviceId()),
-            ("iid", "27960026095955"), ("version_name", "3.7.0"), ("version_code", "30070000"),
-            ("channel", "official"), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
-            ("device_platform", "windows"), ("device_type", "Windows"), ("os_version", "Windows 11")]
-        // 组合：0 Web+全 cookie，1 Web+仅 session cookie，2 PC 客户端参数+仅 session
-        let variants: [(pairs: [(String, String)], cookie: String, ua: String, referer: String)] = [
-            (webPairs, c, chromeUA, "https://www.qishui.com/"),
-            (webPairs, sodaSessionCookie(c), chromeUA, "https://www.qishui.com/"),
-            (pcPairs, sodaSessionCookie(c), "LunaPC/3.7.0(452316191)", ""),
+            ("geo_region", "cn"), ("os_region", "cn"), ("sim_region", ""), ("device_id", did),
+            ("cdid", ""), ("iid", "27960026095955"), ("version_name", "3.3.0"),
+            ("version_code", "30030000"), ("channel", "official"), ("build_mode", "master"),
+            ("network_carrier", ""), ("ac", "wifi"), ("tz_name", "Asia/Shanghai"),
+            ("resolution", ""), ("device_platform", "windows"), ("device_type", "Windows"),
+            ("os_version", "Windows 11"), ("fp", did)]
+        // Web 组：只适用于 playlist/detail、track_v2 这类 Web 口径接口
+        let webPairs: [(String, String)] = [("aid", "386088"), ("device_platform", "web"), ("channel", "pc_web")]
+        let lunaHeaders = ["x-luna-background-type": "foreground",
+                           "x-luna-is-background-req": "0", "x-luna-is-local-user": "1"]
+        // 组合：0 精简PC，1 完整PC，2 Web（全 cookie），3 Web（仅 session）
+        let variants: [(name: String, pairs: [(String, String)], cookie: String,
+                        ua: String, referer: String, headers: [String: String])] = [
+            ("精简PC", miniPairs, sodaSessionCookie(c), "LunaPC/3.0.0(290101097)", "",
+             ["Accept": "application/json", "Content-Type": "application/json; charset=utf-8"]),
+            ("完整PC", pcPairs, sodaSessionCookie(c), "LunaPC/3.3.0(359450208)", "",
+             lunaHeaders.merging(["Accept": "application/json"]) { a, _ in a }),
+            ("Web", webPairs, c, chromeUA, "https://www.qishui.com/", ["Accept": "application/json"]),
+            ("Web-session", webPairs, sodaSessionCookie(c), chromeUA, "https://www.qishui.com/",
+             ["Accept": "application/json"]),
         ]
-        let saved = UserDefaults.standard.integer(forKey: "sodaVariant")
-        var order = [0, 1, 2]
-        if saved >= 0, saved < 3 { order = [saved] + order.filter { $0 != saved } }
+        // 按接口定序：账号/歌单列表类先 PC 组，详情类先 Web 组；
+        // 其他接口（搜索/歌词）保持旧顺序 Web→Web-session→完整PC，不动其行为。
+        let order: [Int]
+        switch path {
+        case "/luna/pc/me", "/luna/pc/me/playlist", "/luna/pc/me/collection/mixed",
+             "/luna/pc/user/playlist":
+            order = [0, 1, 3]
+        case "/luna/pc/playlist/detail":
+            order = [2, 3, 0, 1]
+        default:
+            order = [2, 3, 1]
+        }
         var errs: [String] = []
         for vi in order {
             let v = variants[vi]
             let qs = (v.pairs + extra).map { "\(q($0.0))=\(q($0.1))" }.joined(separator: "&")
             do {
                 let obj = try await http("https://api.qishui.com\(path)?\(qs)", cookie: v.cookie,
-                                         referer: v.referer, ua: v.ua,
-                                         headers: ["Accept": "application/json"])
-                let code = int(obj["status_code"])
-                if code == 0 {
-                    UserDefaults.standard.set(vi, forKey: "sodaVariant")
+                                         referer: v.referer, ua: v.ua, headers: v.headers)
+                if obj["status_code"] != nil {
+                    let code = int(obj["status_code"])
+                    if code == 0 { return obj }
+                    let info = obj["status_info"] as? [String: Any] ?? [:]
+                    var msg = str(info["status_msg"])
+                    if msg.isEmpty { msg = str(obj["status_msg"] ?? obj["message"] ?? obj["msg"]) }
+                    errs.append("\(v.name)组 \(code)\(msg.isEmpty ? "" : " \(msg)")")
+                } else if expect.isEmpty || expect.contains(where: { obj[$0] != nil }) {
                     return obj
+                } else {
+                    // 无 status_code 又无数据字段：空回包/风控页，不许当成功
+                    errs.append("\(v.name)组回包无 status_code 且无数据字段（keys=\(obj.keys.sorted().joined(separator: ",")))")
                 }
-                let info = obj["status_info"] as? [String: Any] ?? [:]
-                errs.append("\(code) \(str(info["status_msg"]))")
             } catch {
-                errs.append((error as? APIError)?.msg ?? error.localizedDescription)
+                errs.append("\(v.name)组 \((error as? APIError)?.msg ?? error.localizedDescription)")
             }
         }
-        throw APIError(msg: "汽水接口被拒（\(errs.joined(separator: "；"))）。登录可能过期，账号页退出汽水重新扫码登录再试")
+        throw APIError(msg: "汽水接口被拒 \(path)（\(errs.joined(separator: "；"))）。登录可能过期，账号页退出汽水重新扫码登录再试")
     }
     // 汽水封面字段 url_cover = {urls: [CDN 前缀], uri: 路径}，完整地址要
     // urls[0] + uri 拼起来（只拿 urls[0] 是个不完整前缀，图加载不出来，
@@ -7090,16 +7341,21 @@ enum PlatformAPI {
     static func sodaPlaylistList(_ obj: [String: Any]) -> [[String: Any]] {
         var list = dicts(obj["playlists"])
         if list.isEmpty { list = dicts((obj["data"] as? [String: Any])?["playlists"]) }
+        if list.isEmpty { list = dicts(obj["mixed_collections"]) }
+        if list.isEmpty { list = dicts((obj["data"] as? [String: Any])?["mixed_collections"]) }
         if list.isEmpty { list = dicts(obj["collection_playlists"]) }
         if list.isEmpty { list = dicts(obj["items"]) }
-        // 有的接口每项包一层 entity.playlist，剥出来
-        return list.map { d in
-            // 剥 entity.playlist / playlist 包装时把外层字段并进来
-            // （封面/计数可能在外层，剥掉就没封面了），内层同名字段优先
+        // 有的接口每项包一层 entity.playlist，剥出来；收藏混合流里还有
+        // 收藏单曲/专辑（entity.track/album），没有 entity.playlist 的
+        // 一律跳过，不许把单曲 id 当歌单
+        return list.compactMap { d in
             var inner: [String: Any]? = nil
-            if let pl = (d["entity"] as? [String: Any])?["playlist"] as? [String: Any] { inner = pl }
-            else if let pl = d["playlist"] as? [String: Any], str(d["id"]).isEmpty { inner = pl }
+            if let entity = d["entity"] as? [String: Any] {
+                guard let pl = entity["playlist"] as? [String: Any] else { return nil }
+                inner = pl
+            } else if let pl = d["playlist"] as? [String: Any], str(d["id"]).isEmpty { inner = pl }
             guard var pl = inner else { return d }
+            // 剥包装时把外层字段并进来（封面/计数可能在外层），内层同名优先
             for (k, v) in d where pl[k] == nil && k != "entity" && k != "playlist" { pl[k] = v }
             if let entity = d["entity"] as? [String: Any] {
                 for (k, v) in entity where pl[k] == nil && k != "playlist" { pl[k] = v }
@@ -7107,28 +7363,80 @@ enum PlatformAPI {
             return pl
         }.filter { !str($0["id"]).isEmpty }
     }
-    static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
-        var errs: [String] = []
-        // 先试收藏歌单接口（不用 uid），不行再 me 拿 uid 走 user/playlist
-        do {
-            let obj = try await sodaHTTP("/luna/pc/me/collection/playlist",
-                                         [("cursor", ""), ("count", "50")], c)
-            let list = sodaPlaylistList(obj)
-            if !list.isEmpty { return sodaMapPlaylists(list) }
-            errs.append("收藏歌单为空")
-        } catch { errs.append((error as? APIError)?.msg ?? error.localizedDescription) }
-        let me = try await sodaHTTP("/luna/pc/me", [], c)
-        var uid = str((me["my_info"] as? [String: Any])?["id"])
-        if uid.isEmpty { uid = str((me["user"] as? [String: Any])?["id"]) }
-        if uid.isEmpty { uid = str(((me["data"] as? [String: Any])?["my_info"] as? [String: Any])?["id"]) }
-        guard !uid.isEmpty else {
-            throw APIError(msg: "汽水没拿到账号 id（\(errs.joined(separator: "；"))），退出重新扫码登录")
+    // 分页拉一类歌单：cursor/next_cursor + has_more，游标重复或无进展即停，
+    // 按 id 去重（服务端偶尔同页重复返回，不去重列表会翻倍）
+    static func sodaPlaylistPages(_ path: String, _ extra: [(String, String)],
+                                  _ c: String, expect: [String]) async throws -> [PlaylistInfo] {
+        var out: [PlaylistInfo] = []
+        var seenIds: Set<String> = []
+        var seenCursors: Set<String> = [""]
+        var cursor = ""
+        for _ in 0..<10 {
+            let obj: [String: Any]
+            do {
+                obj = try await sodaHTTP(path, extra + [("cursor", cursor), ("count", "50")],
+                                         c, expect: expect)
+            } catch {
+                // 已拉到前几页时后续页失败不许把整表丢掉，先返回已有的
+                if !out.isEmpty { break }
+                throw error
+            }
+            let page = sodaMapPlaylists(sodaPlaylistList(obj))
+            for pl in page where !seenIds.contains(pl.rawId) {
+                seenIds.insert(pl.rawId); out.append(pl)
+            }
+            let next = str(obj["next_cursor"] ?? (obj["data"] as? [String: Any])?["next_cursor"])
+            let hasMore = (obj["has_more"] as? Bool) ?? ((obj["data"] as? [String: Any])?["has_more"] as? Bool) ?? false
+            if next.isEmpty || seenCursors.contains(next) || (!hasMore && page.count < 50) { break }
+            seenCursors.insert(next); cursor = next
         }
-        let obj = try await sodaHTTP("/luna/pc/user/playlist",
-                                     [("user_id", uid), ("cursor", ""), ("count", "50")], c)
-        let list = sodaPlaylistList(obj)
-        if list.isEmpty { throw APIError(msg: "汽水歌单为空") }
-        return sodaMapPlaylists(list)
+        return out
+    }
+    static func sodaPlaylists(_ c: String) async throws -> [PlaylistInfo] {
+        guard sodaHasSession(c) else {
+            throw APIError(msg: "汽水登录 cookie 里没有 sessionid/sessionid_ss（只有 sid_guard/ttwid 不算登录），账号页退出汽水重新扫码登录")
+        }
+        var errs: [String] = []
+        var merged: [PlaylistInfo] = []
+        var seen: Set<String> = []
+        func add(_ list: [PlaylistInfo]) {
+            for pl in list where !seen.contains(pl.rawId) {
+                seen.insert(pl.rawId); merged.append(pl)
+            }
+        }
+        // 1) 我的歌单：自建 + 我喜欢（官方侧边栏口径）
+        do {
+            let mine = try await sodaPlaylistPages("/luna/pc/me/playlist", [], c, expect: ["playlists"])
+            if mine.isEmpty { errs.append("me/playlist 返回空") }
+            add(mine)
+        } catch { errs.append("me/playlist：\((error as? APIError)?.msg ?? error.localizedDescription)") }
+        // 2) 收藏的歌单：混合收藏流，只取 entity.playlist。
+        //    收藏为空时服务端可能不回 mixed_collections（只有 status_info），
+        //    expect 放宽到 status_info，这种空不算失败、不记错误。
+        do {
+            let collected = try await sodaPlaylistPages("/luna/pc/me/collection/mixed", [], c,
+                                                        expect: ["mixed_collections", "status_info"])
+            add(collected)
+        } catch { errs.append("me/collection/mixed：\((error as? APIError)?.msg ?? error.localizedDescription)") }
+        if !merged.isEmpty { return merged }
+        // 3) 前两路都空/失败才走公开口径兜底：me 拿 uid → user/playlist。
+        //    任一步失败都把前面两路的原因一起带出，不吞。
+        do {
+            let me = try await sodaHTTP("/luna/pc/me", [], c, expect: ["my_info", "user", "data"])
+            var uid = str((me["my_info"] as? [String: Any])?["id"])
+            if uid.isEmpty { uid = str((me["user"] as? [String: Any])?["id"]) }
+            if uid.isEmpty { uid = str(((me["data"] as? [String: Any])?["my_info"] as? [String: Any])?["id"]) }
+            if uid.isEmpty || uid == "0" {
+                errs.append("me 没拿到账号 id（my_info.id 为空，登录态可能已失效）")
+            } else {
+                let pub = try await sodaPlaylistPages("/luna/pc/user/playlist",
+                                                      [("user_id", uid)], c, expect: ["playlists"])
+                if pub.isEmpty { errs.append("user/playlist 返回空") }
+                add(pub)
+            }
+        } catch { errs.append("me/user/playlist：\((error as? APIError)?.msg ?? error.localizedDescription)") }
+        if !merged.isEmpty { return merged }
+        throw APIError(msg: "汽水歌单拉不到（\(errs.joined(separator: "；"))）。账号页退出汽水重新扫码登录再试")
     }
     static func sodaMapPlaylists(_ list: [[String: Any]]) -> [PlaylistInfo] {
         list.map { d in
@@ -7138,27 +7446,60 @@ enum PlatformAPI {
         }
     }
     static func sodaTracks(_ c: String, _ id: String) async throws -> [Song] {
-        let obj = try await sodaHTTP("/luna/pc/playlist/detail", [("playlist_id", id), ("cursor", ""), ("cnt", "100")], c)
-        var out: [Song] = []
-        let resources = dicts(obj["media_resources"]).isEmpty
-            ? dicts((obj["playlist"] as? [String: Any])?["media_resources"]) : dicts(obj["media_resources"])
-        for item in resources where str(item["type"]) == "track" || item["entity"] != nil {
-            let entity = item["entity"] as? [String: Any] ?? [:]
-            let wrapper = entity["track_wrapper"] as? [String: Any] ?? [:]
-            let t = wrapper["track"] as? [String: Any] ?? [:]
-            if str(t["id"]).isEmpty { continue }
-            let album = t["album"] as? [String: Any] ?? [:]
-            let dur = int(t["duration"])
-            out.append(Song(id: "qs\(str(t["id"]))", title: str(t["name"]),
-                            artist: dicts(t["artists"]).map { str($0["name"]) }.joined(separator: "/"),
-                            album: str(album["name"]), colors: colors("汽水"),
-                            lyrics: [], platform: "汽水", source: "qs",
-                            rawId: str(t["id"]),
-                            img: sodaCover(album).isEmpty ? sodaCover(t) : sodaCover(album),
-                            durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur),
-                            addedAt: addedAt([item, entity, wrapper, t])))
+        guard sodaHasSession(c) else {
+            throw APIError(msg: "汽水登录 cookie 里没有 sessionid/sessionid_ss，账号页退出汽水重新扫码登录")
         }
-        if out.isEmpty { throw APIError(msg: "汽水歌单歌曲为空") }
+        // 详情分页：cnt=100 一页，续页游标优先 next_cursor，没有就按
+        // 偏移量 cursor=100/200…（musicdl 口径）；按歌曲 id 去重防重复页
+        var out: [Song] = []
+        var seenIds: Set<String> = []
+        var seenCursors: Set<String> = [""]
+        var cursor = ""
+        var offset = 0
+        for _ in 0..<10 {
+            let obj: [String: Any]
+            do {
+                obj = try await sodaHTTP("/luna/pc/playlist/detail",
+                                         [("playlist_id", id), ("cursor", cursor), ("cnt", "100")],
+                                         c, expect: ["media_resources", "playlist"])
+            } catch {
+                if !out.isEmpty { break }
+                throw error
+            }
+            let resources = dicts(obj["media_resources"]).isEmpty
+                ? dicts((obj["playlist"] as? [String: Any])?["media_resources"]) : dicts(obj["media_resources"])
+            var pageCount = 0
+            for item in resources where str(item["type"]) == "track" || item["entity"] != nil {
+                let entity = item["entity"] as? [String: Any] ?? [:]
+                let wrapper = entity["track_wrapper"] as? [String: Any] ?? [:]
+                let t = wrapper["track"] as? [String: Any] ?? [:]
+                let tid = str(t["id"])
+                if tid.isEmpty || seenIds.contains(tid) { continue }
+                seenIds.insert(tid); pageCount += 1
+                let album = t["album"] as? [String: Any] ?? [:]
+                let dur = int(t["duration"])
+                out.append(Song(id: "qs\(tid)", title: str(t["name"]),
+                                artist: dicts(t["artists"]).map { str($0["name"]) }.joined(separator: "/"),
+                                album: str(album["name"]), colors: colors("汽水"),
+                                lyrics: [], platform: "汽水", source: "qs",
+                                rawId: tid,
+                                img: sodaCover(album).isEmpty ? sodaCover(t) : sodaCover(album),
+                                durationSec: dur > 10000 ? Double(dur) / 1000 : Double(dur),
+                                addedAt: addedAt([item, entity, wrapper, t])))
+            }
+            if pageCount == 0 { break }
+            let next = str(obj["next_cursor"])
+            if !next.isEmpty {
+                if seenCursors.contains(next) { break }
+                seenCursors.insert(next); cursor = next; continue
+            }
+            // 无 next_cursor：满页才按偏移续拉，不满页说明已到底
+            if resources.count < 100 { break }
+            offset += 100; cursor = String(offset)
+            if seenCursors.contains(cursor) { break }
+            seenCursors.insert(cursor)
+        }
+        if out.isEmpty { throw APIError(msg: "汽水歌单歌曲为空（playlist_id=\(id)，详情接口无 media_resources 或全是非歌曲条目）") }
         return out
     }
 }
